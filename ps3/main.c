@@ -3,6 +3,7 @@
 #include <io/pad.h>
 #include <lv2/systime.h>
 #include <net/netctl.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,12 +13,14 @@
 #include "iperf.h"
 #include "iperf_api.h"
 #include "screen.h"
+#include "build_info.h"
 
 enum { LOG_ROWS = 7, LOG_COLUMNS = 92, CONTROLLERS = 7 };
-enum field { DESTINATION, PORT_NUMBER, PROTOCOL, DURATION_SETTING, DIRECTION, FIELD_COUNT };
+enum field { DESTINATION, PORT_NUMBER, PROTOCOL, DURATION_SETTING, DIRECTION, LOG_SETTING, FIELD_COUNT };
 enum status { READY, CLIENT, SERVER, STOPPING, COMPLETE, STOPPED, FAILED };
 
 static const unsigned durations[] = {5, 10, 15, 30, 60};
+static const char *const log_levels[] = { "OFF", "INFO", "DEBUG", "TRACE" };
 static const uint32_t background = 0x0c1421;
 static const uint32_t panel = 0x172436;
 static const uint32_t ink = 0xe4edf9;
@@ -49,6 +52,16 @@ static enum field field = DESTINATION;
 static int digit;
 static char local_ip[INET_ADDRSTRLEN] = "";
 static uint16_t buttons[CONTROLLERS];
+static enum ps3_log_level log_level = PS3_LOG_DEFAULT;
+static int network_result, netctl_result;
+
+static void log_environment(void)
+{
+    ps3_log(PS3_LOG_INFO, "%s build=%s revision=%s netInitialize=0x%08x netCtlInit=0x%08x local=%s port=%u",
+            PACKAGE_STRING, PS3_BUILD_TYPE, PS3_BUILD_REV, (unsigned)network_result,
+            (unsigned)netctl_result, local_ip[0] ? local_ip : "unavailable", settings.port);
+    ps3_log_network_pool();
+}
 
 static sys_lwmutex_t log_mutex;
 static char log_rows[LOG_ROWS][LOG_COLUMNS + 1];
@@ -70,6 +83,7 @@ static void commit_line(void)
 static int log_write(void *cookie, const char *text, int size)
 {
     (void)cookie;
+    ps3_log_output(text, size);
     sysLwMutexLock(&log_mutex, 0);
     for (int pos = 0; pos < size; pos++) {
         if (text[pos] == '\n') {
@@ -99,6 +113,13 @@ static void clear_log(void)
     sysLwMutexUnlock(&log_mutex);
 }
 
+static bool retry_listener(int error)
+{
+    return error == ENOBUFS || error == ENOMEM || error == EMFILE ||
+           error == ENFILE || error == EAGAIN || error == EINTR ||
+           error == ECONNABORTED || error == EBADF;
+}
+
 static void *run_iperf(void *arg)
 {
     (void)arg;
@@ -123,6 +144,7 @@ static void *run_iperf(void *arg)
     iperf_set_test_server_port(test, settings.port);
 
     if (settings.role == 'c') {
+        ps3_log_session();
         iperf_set_test_server_hostname(test, settings.address);
         iperf_set_test_duration(test, durations[settings.duration]);
         iperf_set_test_reverse(test, settings.reverse);
@@ -131,31 +153,58 @@ static void *run_iperf(void *arg)
             iperf_set_test_blksize(test, 1200);
             iperf_set_test_rate(test, UDP_RATE);
         }
+        ps3_log(PS3_LOG_INFO, "session start role=client peer=%s:%u protocol=%s streams=1 reverse=%d duration=%u block=%d window=%d mss=%d",
+                settings.address, settings.port, settings.udp ? "UDP" : "TCP",
+                settings.reverse, durations[settings.duration], test->settings->blksize,
+                test->settings->socket_bufsize, test->settings->mss);
         result = iperf_run_client(test);
         if (result < 0 && !ps3_stop_requested())
             iperf_err(test, "%s", iperf_strerror(i_errno));
+        ps3_log(PS3_LOG_INFO, "session end role=client result=%d stopped=%d", result, ps3_stop_requested());
     } else {
+        unsigned consecutive_errors = 0;
         do {
+            int64_t started = sysGetSystemTime();
+            i_errno = 0;
+            errno = 0;
             result = iperf_run_server(test);
+            int error = errno;
             if (ps3_stop_requested())
                 break;
             if (result < 0)
                 iperf_err(test, "%s", iperf_strerror(i_errno));
-            if (result < -1)
-                break;
+            ps3_log_flush();
+            if (result < -1) {
+                if (!retry_listener(error) || ++consecutive_errors > 3)
+                    break;
+                ps3_log(PS3_LOG_INFO, "retry listener attempt=%u errno=%d i_errno=%d",
+                        consecutive_errors, error, i_errno);
+            } else {
+                consecutive_errors = 0;
+            }
             /* Keep the UI output open while resetting per-client state. */
+            int listener = test->listener;
             test->outfile = stdout;
             iperf_reset_test(test);
             test->outfile = output;
+            test->listener = listener;
+            if (result < 0 && (result < -1 || sysGetSystemTime() - started < 250000)) {
+                for (int i = 0; i < 5 && !ps3_stop_requested(); ++i)
+                    usleep(50000);
+            }
         } while (!ps3_stop_requested());
     }
 
 finish:
-    if (test)
+    if (test) {
+        if (test->listener >= 0)
+            close(test->listener);
         iperf_free_test(test);
+    }
     if (output)
         fclose(output);
     tmr_destroy();
+    ps3_log_flush();
     atomic_store(&status, ps3_stop_requested() ? STOPPED : result < 0 ? FAILED : COMPLETE);
     atomic_store(&worker_finished, true);
     return NULL;
@@ -188,6 +237,7 @@ static void start_or_stop(char role)
     }
 
     clear_log();
+    log_environment();
     struct in_addr address;
     if (role == 'c' &&
         (!ps3_parse_ipv4(settings.address, &address) ||
@@ -256,6 +306,11 @@ static void edit_setting(int delta)
         break;
     case DIRECTION:
         settings.reverse = !settings.reverse;
+        break;
+    case LOG_SETTING:
+        log_level = cycle(log_level, delta, sizeof(log_levels) / sizeof(log_levels[0]));
+        ps3_log_set_level(log_level);
+        log_environment();
         break;
     default:
         break;
@@ -420,7 +475,9 @@ static unsigned draw(enum status state)
     draw_field(PROTOCOL, 405, 82, 207, "PROTOCOLO DO CLIENTE", settings.udp ? "UDP 1 Mbit/s" : "TCP");
     snprintf(text, sizeof(text), "%u s", durations[settings.duration]);
     draw_field(DURATION_SETTING, 28, 123, 146, "DURACAO DO CLIENTE", text);
-    draw_field(DIRECTION, 182, 123, 430, "SENTIDO DO CLIENTE", settings.reverse ? "RECEBER DO SERVIDOR" : "ENVIAR AO SERVIDOR");
+    draw_field(DIRECTION, 182, 123, 296, "SENTIDO DO CLIENTE", settings.reverse ? "RECEBER DO SERVIDOR" : "ENVIAR AO SERVIDOR");
+    draw_field(LOG_SETTING, 486, 123, 126, "LOG EM DISCO",
+               log_level != PS3_LOG_OFF && ps3_log_disk_error() ? "FALHA" : log_levels[log_level]);
 
     screen_rect(28, 173, 584, 106, panel);
     screen_text(38, 182, 1, accent, "REGISTRO DO TESTE");
@@ -441,20 +498,29 @@ static unsigned draw(enum status state)
 
 int main(void)
 {
+    if (ps3_log_init() == 0)
+        ps3_log_set_level(log_level);
     if (!screen_init()) {
         fputs("iperf3: falha ao inicializar a saida de video\n", stderr);
+        ps3_log_close();
         return 1;
     }
     if (ps3_mutex_init(&log_mutex) != 0) {
         fputs("iperf3: falha ao inicializar o registro\n", stderr);
         screen_close();
+        ps3_log_close();
         return 1;
     }
     draw(READY);
     bool pad_ready = ioPadInit(CONTROLLERS) == 0;
     bool callback_ready = sysUtilRegisterCallback(0, system_event, NULL) == 0;
-    bool net_ready = netInitialize() == 0;
-    bool netctl_ready = net_ready && netCtlInit() == 0;
+    network_result = netInitialize();
+    bool net_ready = network_result == 0;
+    netctl_result = net_ready ? netCtlInit() : -1;
+    bool netctl_ready = net_ready && netctl_result == 0;
+    refresh_local_ip(netctl_ready);
+    log_environment();
+    ps3_log_flush();
     if (!net_ready) {
         atomic_store(&status, FAILED);
         log_message("Falha ao inicializar a rede do PS3.");
@@ -462,6 +528,7 @@ int main(void)
 
     int64_t next_ip_check = 0;
     int last_status = -1;
+    int last_disk_error = 0;
     unsigned last_revision = 0;
     while (!exit_requested || worker_started) {
         sysUtilCheckCallback();
@@ -481,25 +548,35 @@ int main(void)
         bool ip_changed = false;
         if (now >= next_ip_check) {
             next_ip_check = now + 1000000;
+            ps3_log_stuck_socket_io();
             ip_changed = refresh_local_ip(netctl_ready);
+            if (ip_changed)
+                log_environment();
+            ps3_log_flush();
         }
         sysLwMutexLock(&log_mutex, 0);
         unsigned revision = log_revision;
         sysLwMutexUnlock(&log_mutex);
         int current = atomic_load(&status);
+        int disk_error = ps3_log_disk_error();
         if (current != last_status || revision != last_revision ||
-            pressed || old_pad != pad_connected || ip_changed) {
+            pressed || old_pad != pad_connected || ip_changed || disk_error != last_disk_error) {
             last_revision = draw(current);
             last_status = current;
+            last_disk_error = disk_error;
         }
         usleep(16000);
     }
 
     if (netctl_ready) netCtlTerm();
-    if (net_ready) netDeinitialize();
+    if (net_ready) {
+        int result = netDeinitialize();
+        ps3_log(PS3_LOG_INFO, "netDeinitialize rc=0x%08x", (unsigned)result);
+    }
     if (callback_ready) sysUtilUnregisterCallback(0);
     if (pad_ready) ioPadEnd();
     sysLwMutexDestroy(&log_mutex);
     screen_close();
+    ps3_log_close();
     return 0;
 }

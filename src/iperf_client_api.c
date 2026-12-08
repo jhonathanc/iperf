@@ -358,7 +358,7 @@ iperf_handle_message_client(struct iperf_test *test)
         }
     }
 #ifdef IPERF_PS3
-    test->state = state;
+    iperf_set_test_state(test, state);
 #endif
 
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
@@ -480,6 +480,10 @@ iperf_connect(struct iperf_test *test)
         i_errno = IECONNECT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(test->ctrl_sck, PS3_SOCKET_CONTROL);
+    ps3_log_socket_buffers(test->ctrl_sck);
+#endif
 
     // set TCP_NODELAY for lower latency on control messages
     int flag = 1;
@@ -653,6 +657,9 @@ iperf_run_client(struct iperf_test * test)
     int64_t timeout_us;
     int64_t rcv_timeout_us;
     int i_errno_save;
+#ifdef IPERF_PS3
+    int saved_errno;
+#endif
 
     if (NULL == test)
     {
@@ -698,6 +705,10 @@ iperf_run_client(struct iperf_test * test)
 
     startup = 1;
     while (test->state != IPERF_DONE) {
+#ifdef IPERF_PS3
+        if (iperf_ps3_stream_error(test) < 0)
+            goto cleanup_and_fail;
+#endif
 	memcpy(&read_set, &test->read_set, sizeof(fd_set));
 	memcpy(&write_set, &test->write_set, sizeof(fd_set));
 	iperf_time_now(&now);
@@ -933,20 +944,33 @@ iperf_run_client(struct iperf_test * test)
 
   cleanup_and_fail:
     /* Cancel all outstanding threads */
+#ifdef IPERF_PS3
+    saved_errno = errno;
+    test->done = 1;
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        sp->done = 1;
+        if (sp->thread_created)
+            iperf_stream_cancel(sp);
+    }
+#endif
     i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {
+#ifndef IPERF_PS3
         if (sp->done) {
             continue;
         }
+#endif
         sp->done = 1;
         int rc;
         if (sp->thread_created == 1) {
+#ifndef IPERF_PS3
             rc = iperf_stream_cancel(sp);
             if (!IPERF_THREAD_GONE(rc)) {
                 i_errno = IEPTHREADCANCEL;
                 errno = rc;
                 iperf_err(test, "cleanup_and_fail in pthread_cancel - %s", iperf_strerror(i_errno));
             }
+#endif
             rc = iperf_stream_join(sp);
             if (!IPERF_THREAD_GONE(rc)) {
                 i_errno = IEPTHREADJOIN;
@@ -971,6 +995,7 @@ iperf_run_client(struct iperf_test * test)
         test->ctrl_sck = -1;
     }
     i_errno = i_errno_save;
+    errno = saved_errno;
 #endif
     if (test->json_output) {
         cJSON_AddStringToObject(test->json_top, "error", iperf_strerror(i_errno));

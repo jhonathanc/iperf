@@ -31,6 +31,12 @@ com versões mais recentes do PSL1GHT no PS3HEN.
 | **← / →** | Seleciona o dígito do endereço ou da porta |
 | **↑ / ↓** | Altera o dígito ou o valor do campo |
 
+Com o teste parado, selecione **LOG EM DISCO** com **L1 / R1** e mude o
+nível com **↑ / ↓**. **OFF** desativa a gravação, **INFO** registra sessões e
+resultados, **DEBUG** inclui sockets, threads e buffers, e **TRACE** inclui
+transições de estado e detalhes de I/O. A tela continua mostrando as últimas
+sete linhas em qualquer nível. A compilação inicia em **INFO** por padrão.
+
 O endereço local e as medições aparecem na tela. A porta padrão é **5201**.
 No modo cliente, informe o IPv4 do outro equipamento e escolha o protocolo,
 a duração e o sentido. No modo servidor, o outro equipamento escolhe os
@@ -47,6 +53,48 @@ iperf3 -c 192.168.1.42 -R
 
 Para testar o PS3 como cliente, execute `iperf3 -s` no computador, ajuste
 o destino no console e pressione **X**.
+
+## Recuperar os logs
+
+Depois do teste, pare o servidor e saia pelo **Triângulo** para descarregar o
+log. Com o FTP do console habilitado, copie os arquivos que existirem em
+`/dev_hdd0/game/IPERF0003/USRDIR/logs/`.
+
+- `iperf3-current.log` recebe dados em sequência entre sessões e aberturas.
+- `iperf3-previous.log` guarda a rotação mais recente. Cada arquivo tem
+  limite de 2 MiB. O campo mostra **FALHA** se o GameOS impedir a gravação.
+  Para tentar abrir o arquivo novamente, passe por **OFF** ao trocar o nível.
+
+Envie também o CSV e o JSON do teste correspondente. No log, `boot` e `s`
+identificam a abertura do aplicativo e a sessão, `+…ms` marca o tempo
+monotônico e `state` indica o estado do protocolo.
+
+## Benchmarks no Windows
+
+Com o PS3 em modo servidor, execute estes comandos no PowerShell.
+
+```powershell
+$iperf = Join-Path $env:USERPROFILE 'Downloads\iperf-3.22.1-win64\iperf3.exe'
+.\ps3\benchmark-windows.ps1 -IperfPath $iperf -Profile Baseline -Build HEN-info
+.\ps3\benchmark-windows.ps1 -IperfPath $iperf -Profile Recovery -Build HEN-debug
+```
+
+O padrão é `192.168.15.75:5201`. Use `-PS3` e `-Port` para outro
+console. Os perfis `Baseline`, `BufferSweep`, `Stress` e `Sustained`
+cobrem respectivamente fluxos paralelos, janelas de 64 KiB a 1 MiB,
+dez repetições por sentido a 256 KiB e sessões de 120 e 300 segundos.
+`Recovery` tenta a janela de `-FailureWindowKiB` e faz um teste leve a
+64 KiB. Uma falha no teste leve sinaliza que é necessário verificar o
+servidor manualmente. Cada execução salva CSV, JSON, stdout e stderr em
+`ps3/build/benchmarks/`.
+
+Para comparar impacto do logger, rode o mesmo perfil primeiro com **OFF** e
+depois com **INFO**, usando identificadores de build diferentes. Passe o
+CSV inicial em `-CompareWithCsv` para preencher a variação da taxa recebida.
+`PoolComparison` executa as mesmas quatro baterias para cada build fornecida
+pelo operador. `-PoolKiB` identifica o tamanho nos resultados e serve como
+metadado. As builds do projeto usam os 128 KiB do SDK. Veja a
+[auditoria técnica](NETWORK_DIAGNOSTICS.md).
 
 ## Recursos do porte
 

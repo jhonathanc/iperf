@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "log.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -8,25 +9,188 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/reent.h>
 #include <unistd.h>
 
 /* Call the SDK functions from this translation unit. */
 #undef accept
 #undef poll
 #undef socket
+#undef bind
+#undef connect
+#undef listen
+#undef shutdown
+#undef close
+#undef setsockopt
+#undef getsockopt
 
 enum { STOP_POLL_MS = 50, SOCKET_TIMEOUT_MS = 5000 };
 
 static atomic_bool stop_requested;
+static atomic_uint active_threads;
+static _Atomic unsigned char socket_roles[FD_SETSIZE];
+static atomic_bool socket_stopping[FD_SETSIZE];
+enum { IO_IDLE, IO_SEND, IO_RECV, IO_POLL, IO_NET_SEND };
+static _Atomic unsigned char socket_io_phase[FD_SETSIZE];
+static _Atomic int64_t socket_stop_time[FD_SETSIZE];
+#ifdef PS3_TRACE_NET_SEND
+static atomic_uint socket_send_size[FD_SETSIZE];
+static atomic_uint socket_send_flags[FD_SETSIZE];
+#endif
+extern int closesocket(int fd);
+static netInitParam network_pool;
+static int network_pool_result;
+static bool network_pool_seen;
+
+/* The SDK libc's __getreent() returns _impure_ptr for every PPU thread.
+ * Keep Newlib's errno and scratch state private to our worker threads. */
+static struct {
+    atomic_bool reserved;
+    _Atomic sys_ppu_thread_t owner;
+    struct _reent *context;
+} worker_contexts[32];
+static atomic_uint registered_contexts;
+
+struct _reent *__real___getreent(void);
+
+struct _reent *__wrap___getreent(void)
+{
+    sys_ppu_thread_t id;
+    if (atomic_load(&registered_contexts) && sysThreadGetId(&id) == 0) {
+        for (size_t i = 0; i < sizeof(worker_contexts) / sizeof(worker_contexts[0]); i++)
+            if (atomic_load(&worker_contexts[i].owner) == id)
+                return worker_contexts[i].context;
+    }
+    return __real___getreent();
+}
+
+static bool tracks_socket(int fd)
+{
+    return fd >= 0 && (fd & SOCKET_FD_MASK) && SOCKET_FD(fd) < FD_SETSIZE;
+}
+
+static atomic_bool *socket_stop_flag(int fd)
+{
+    return tracks_socket(fd) ? &socket_stopping[SOCKET_FD(fd)] : NULL;
+}
+
+static bool io_stop_requested(const atomic_bool *flag)
+{
+    return ps3_stop_requested() ||
+           (flag && atomic_load_explicit(flag, memory_order_relaxed));
+}
+
+static _Atomic unsigned char *trace_socket_io(int fd)
+{
+    return ps3_log_enabled(PS3_LOG_TRACE) && tracks_socket(fd) ?
+        &socket_io_phase[SOCKET_FD(fd)] : NULL;
+}
+
+#ifdef PS3_TRACE_NET_SEND
+ssize_t __real_netSend(s32 fd, const void *buffer, size_t size, s32 flags);
+
+ssize_t __wrap_netSend(s32 fd, const void *buffer, size_t size, s32 flags)
+{
+    if (fd < 0 || fd >= FD_SETSIZE || !ps3_log_enabled(PS3_LOG_TRACE))
+        return __real_netSend(fd, buffer, size, flags);
+
+    unsigned char previous = atomic_load_explicit(&socket_io_phase[fd], memory_order_relaxed);
+    atomic_store_explicit(&socket_send_size[fd], size, memory_order_relaxed);
+    atomic_store_explicit(&socket_send_flags[fd], flags, memory_order_relaxed);
+    atomic_store_explicit(&socket_io_phase[fd], IO_NET_SEND, memory_order_release);
+    ssize_t result = __real_netSend(fd, buffer, size, flags);
+    atomic_store_explicit(&socket_io_phase[fd], previous, memory_order_release);
+    return result;
+}
+#endif
+
+static enum ps3_socket_role get_role(int fd)
+{
+    return tracks_socket(fd) ? atomic_load(&socket_roles[SOCKET_FD(fd)]) : PS3_SOCKET_UNKNOWN;
+}
+
+static const char *role_name(int fd)
+{
+    static const char *const names[] = { "unknown", "control", "listener", "stream" };
+    return names[get_role(fd)];
+}
+
+void ps3_socket_role(int fd, enum ps3_socket_role role)
+{
+    if (tracks_socket(fd))
+        atomic_store(&socket_roles[SOCKET_FD(fd)], role);
+    ps3_log(PS3_LOG_DEBUG, "socket role=%s fd=%d raw=%d", role_name(fd), fd, SOCKET_FD(fd));
+}
+
+bool ps3_is_stream_socket(int fd)
+{
+    return get_role(fd) == PS3_SOCKET_STREAM;
+}
+
+static int native_error(int rc, int error)
+{
+    /* libnet uses ENOSYS as its own guard when the module is uninitialized. */
+    return rc < 0 && error != ENOSYS ? net_errno : -1;
+}
+
+static void socket_event(const char *operation, int fd, int rc, int error, int native)
+{
+    enum ps3_log_level level = rc < 0 ? PS3_LOG_INFO : PS3_LOG_DEBUG;
+    if (ps3_log_enabled(level))
+        ps3_log(level, "%s role=%s fd=%d raw=%d rc=%d errno=%d (%s) gameos=%d",
+                operation, role_name(fd), fd, fd < 0 ? -1 : SOCKET_FD(fd),
+                rc, error, error ? strerror(error) : "-", native);
+}
+
+static int report_socket(const char *operation, int fd, int rc, int saved)
+{
+    int error = rc < 0 ? saved : 0;
+    int native = native_error(rc, saved);
+    socket_event(operation, fd, rc, error, native);
+    errno = saved;
+    return rc;
+}
+
+s32 __real_netInitializeNetworkEx(netInitParam *param);
+
+s32 __wrap_netInitializeNetworkEx(netInitParam *param)
+{
+    network_pool = *param;
+    network_pool_seen = true;
+    network_pool_result = __real_netInitializeNetworkEx(param);
+    return network_pool_result;
+}
+
+void ps3_log_network_pool(void)
+{
+    if (!network_pool_seen)
+        return;
+    u32 alignment = network_pool.memory & (0u - network_pool.memory);
+    ps3_log(PS3_LOG_INFO, "netInitializeNetworkEx rc=0x%08x pool_bytes=%u address=0x%08x alignment=%u flags=0x%x",
+            (unsigned)network_pool_result, network_pool.memory_size, network_pool.memory, alignment,
+            (unsigned)network_pool.flags);
+}
+
+s32 __real_netFinalizeNetwork(void);
+
+s32 __wrap_netFinalizeNetwork(void)
+{
+    s32 result = __real_netFinalizeNetwork();
+    ps3_log(PS3_LOG_INFO, "netFinalizeNetwork rc=0x%08x", (unsigned)result);
+    return result;
+}
 
 void ps3_set_stop(bool stop)
 {
     atomic_store(&stop_requested, stop);
+    if (stop)
+        ps3_log(PS3_LOG_DEBUG, "stop requested active_threads=%u", atomic_load(&active_threads));
 }
 
 bool ps3_stop_requested(void)
 {
-    return atomic_load(&stop_requested);
+    return atomic_load_explicit(&stop_requested, memory_order_relaxed);
 }
 
 static int check_socket(int fd)
@@ -41,21 +205,177 @@ static int check_socket(int fd)
 
 int ps3_socket(int family, int type, int protocol)
 {
-    return check_socket(socket(family, type, protocol));
+    int result = socket(family, type, protocol);
+    int saved = errno;
+    atomic_bool *stop = socket_stop_flag(result);
+    if (stop)
+        atomic_store_explicit(stop, false, memory_order_relaxed);
+    report_socket("socket", result, result, saved);
+    return check_socket(result);
 }
 
 int ps3_accept(int fd, struct sockaddr *address, socklen_t *len)
 {
-    return check_socket(accept(fd, address, len));
+    int result = accept(fd, address, len);
+    int saved = errno;
+    atomic_bool *stop = socket_stop_flag(result);
+    if (stop)
+        atomic_store_explicit(stop, false, memory_order_relaxed);
+    report_socket("accept", fd, result, saved);
+    return check_socket(result);
 }
 
-int ps3_poll(struct pollfd *fds, nfds_t count, int timeout)
+int ps3_bind(int fd, const struct sockaddr *address, socklen_t len)
+{
+    int result = bind(fd, address, len);
+    return report_socket("bind", fd, result, errno);
+}
+
+int ps3_connect(int fd, const struct sockaddr *address, socklen_t len)
+{
+    int result = connect(fd, address, len);
+    int saved = errno;
+    if (result >= 0 || (saved != EINPROGRESS && saved != EWOULDBLOCK))
+        return report_socket("connect", fd, result, saved);
+    ps3_log(PS3_LOG_DEBUG, "connect pending fd=%d raw=%d errno=%d gameos=%d",
+            fd, SOCKET_FD(fd), saved, native_error(result, saved));
+    errno = saved;
+    return result;
+}
+
+int ps3_listen(int fd, int backlog)
+{
+    int result = listen(fd, backlog);
+    return report_socket("listen", fd, result, errno);
+}
+
+int ps3_shutdown(int fd, int mode)
+{
+    int result = shutdown(fd, mode);
+    return report_socket("shutdown", fd, result, errno);
+}
+
+void ps3_cancel_socket(int fd)
+{
+    atomic_bool *stop = socket_stop_flag(fd);
+    if (stop) {
+        if (ps3_log_enabled(PS3_LOG_TRACE))
+            atomic_store(&socket_stop_time[SOCKET_FD(fd)], sysGetSystemTime());
+        atomic_store_explicit(stop, true, memory_order_relaxed);
+    }
+    ps3_log(PS3_LOG_DEBUG, "stream stop requested fd=%d", fd);
+    ps3_shutdown(fd, SHUT_RDWR);
+}
+
+void ps3_log_stuck_socket_io(void)
+{
+    if (!ps3_log_enabled(PS3_LOG_TRACE))
+        return;
+    const int64_t now = sysGetSystemTime();
+    static const char *const phases[] = { "idle", "send", "recv", "poll", "netSend" };
+    for (int fd = 0; fd < FD_SETSIZE; fd++) {
+        int64_t stopped = atomic_load(&socket_stop_time[fd]);
+        if (!stopped || now - stopped < 1000000 ||
+            !atomic_compare_exchange_strong(&socket_stop_time[fd], &stopped, 0))
+            continue;
+        unsigned phase = atomic_load_explicit(&socket_io_phase[fd], memory_order_acquire);
+#ifdef PS3_TRACE_NET_SEND
+        if (phase == IO_NET_SEND) {
+            ps3_log(PS3_LOG_INFO, "socket still inside native netSend raw=%d bytes=%u flags=0x%02x after cancel +%lldms",
+                    fd, atomic_load_explicit(&socket_send_size[fd], memory_order_relaxed),
+                    atomic_load_explicit(&socket_send_flags[fd], memory_order_relaxed),
+                    (long long)(now - stopped) / 1000);
+            continue;
+        }
+#endif
+        if (phase != IO_IDLE)
+            ps3_log(PS3_LOG_INFO, "socket still inside native %s raw=%d after cancel +%lldms",
+                    phases[phase], fd, (long long)(now - stopped) / 1000);
+    }
+}
+
+int ps3_close(int fd)
+{
+    if (fd < 0 || !(fd & SOCKET_FD_MASK))
+        return close(fd);
+
+    /* Clear the metadata before the SDK can hand this descriptor out again. */
+    const char *role = role_name(fd);
+    if (tracks_socket(fd)) {
+        atomic_store(&socket_stop_time[SOCKET_FD(fd)], 0);
+        atomic_store(&socket_roles[SOCKET_FD(fd)], PS3_SOCKET_UNKNOWN);
+    }
+    int result = closesocket(fd);
+    int saved = errno;
+    int native = native_error(result, saved);
+    ps3_log(result < 0 ? PS3_LOG_INFO : PS3_LOG_DEBUG,
+            "close role=%s fd=%d raw=%d rc=%d errno=%d gameos=%d",
+            role, fd, SOCKET_FD(fd), result, result < 0 ? saved : 0, native);
+    errno = saved;
+    return result;
+}
+
+int ps3_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
+{
+    int result = getsockopt(fd, level, option, value, len);
+    int saved = errno;
+    if (result < 0)
+        ps3_log(PS3_LOG_INFO, "getsockopt level=0x%x option=0x%x", level, option);
+    return report_socket("getsockopt", fd, result, saved);
+}
+
+int ps3_setsockopt(int fd, int level, int option, const void *value, socklen_t len)
+{
+    int result = setsockopt(fd, level, option, value, len);
+    int saved = errno;
+    int native = native_error(result, saved);
+    if (level == SOL_SOCKET && (option == SO_SNDBUF || option == SO_RCVBUF) &&
+        len == sizeof(int) && ps3_log_enabled(result < 0 ? PS3_LOG_INFO : PS3_LOG_DEBUG)) {
+        int effective = 0;
+        socklen_t size = sizeof(effective);
+        int status = getsockopt(fd, level, option, &effective, &size);
+        int read_error = status < 0 ? errno : 0;
+        int read_native = native_error(status, read_error);
+        int requested;
+        memcpy(&requested, value, sizeof(requested));
+        ps3_log(result < 0 ? PS3_LOG_INFO : PS3_LOG_DEBUG,
+                "%s role=%s fd=%d raw=%d requested=%d set_rc=%d errno=%d (%s) gameos=%d read_rc=%d read_errno=%d read_gameos=%d effective=%d delta=%lld",
+                option == SO_SNDBUF ? "SO_SNDBUF" : "SO_RCVBUF", role_name(fd), fd,
+                SOCKET_FD(fd), requested, result, result < 0 ? saved : 0,
+                result < 0 ? strerror(saved) : "-", native, status, read_error, read_native,
+                status < 0 ? -1 : effective, status < 0 ? 0 : (long long)effective - requested);
+    } else if (result < 0) {
+        ps3_log(PS3_LOG_INFO, "setsockopt level=0x%x option=0x%x", level, option);
+    }
+    socket_event("setsockopt", fd, result, result < 0 ? saved : 0, native);
+    errno = saved;
+    return result;
+}
+
+void ps3_log_socket_buffers(int fd)
+{
+    if (!ps3_log_enabled(PS3_LOG_DEBUG))
+        return;
+    int saved = errno;
+    int send_size = -1, recv_size = -1;
+    socklen_t size = sizeof(int);
+    ps3_getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_size, &size);
+    size = sizeof(int);
+    ps3_getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_size, &size);
+    ps3_log(PS3_LOG_DEBUG, "effective buffers role=%s fd=%d raw=%d send=%d recv=%d",
+            role_name(fd), fd, SOCKET_FD(fd), send_size, recv_size);
+    errno = saved;
+}
+
+static int poll_sockets(struct pollfd *fds, nfds_t count, int timeout, const atomic_bool *stop)
 {
     const int64_t deadline = timeout < 0 ? INT64_MAX :
                              sysGetSystemTime() + (int64_t)timeout * 1000;
+    unsigned buffer_retries = 0;
+    _Atomic unsigned char *phase = stop && count == 1 ? trace_socket_io(fds[0].fd) : NULL;
 
     do {
-        if (ps3_stop_requested()) {
+        if (io_stop_requested(stop)) {
             errno = ECANCELED;
             return -1;
         }
@@ -69,12 +389,44 @@ int ps3_poll(struct pollfd *fds, nfds_t count, int timeout)
                 wait_ms = (remaining + 999) / 1000;
         }
 
-        int ready = poll(fds, count, wait_ms);
-        if (ready != 0)
+        int ready = 0;
+        if (count) {
+            if (phase)
+                atomic_store_explicit(phase, IO_POLL, memory_order_relaxed);
+            ready = poll(fds, count, wait_ms);
+            if (phase)
+                atomic_store_explicit(phase, IO_IDLE, memory_order_relaxed);
+        } else if (wait_ms)
+            usleep(wait_ms * 1000);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0) {
+            int saved = errno;
+            int native = native_error(ready, saved);
+            if (saved == ENOBUFS && buffer_retries < 3 &&
+                deadline - sysGetSystemTime() > 10000) {
+                ++buffer_retries;
+                ps3_log(PS3_LOG_TRACE, "poll retry=%u descriptors=%u errno=%d gameos=%d",
+                        buffer_retries, (unsigned)count, saved, native);
+                usleep(10000);
+                continue;
+            }
+            ps3_log(PS3_LOG_INFO,
+                    "poll rc=%d descriptors=%u timeout_ms=%d retries=%u errno=%d (%s) gameos=%d",
+                    ready, (unsigned)count, timeout, buffer_retries, saved, strerror(saved), native);
+            errno = saved;
+            return ready;
+        }
+        if (ready > 0)
             return ready;
     } while (sysGetSystemTime() < deadline);
 
     return 0;
+}
+
+int ps3_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    return poll_sockets(fds, count, timeout, NULL);
 }
 
 int ps3_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *errorfds,
@@ -113,6 +465,7 @@ int ps3_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *errorfds,
     for (nfds_t i = 0; i < count; i++) {
         const struct pollfd *item = &descriptors[i];
         if (item->revents & POLLNVAL) {
+            socket_event("poll POLLNVAL", item->fd, -1, EBADF, -1);
             errno = EBADF;
             return -1;
         }
@@ -132,54 +485,87 @@ int ps3_connect_error(int fd, int *error)
 {
     socklen_t len = sizeof(*error);
     if (getsockopt(fd, SOL_SOCKET, SO_ERROR, error, &len) < 0)
-        return -1;
+        return report_socket("getsockopt SO_ERROR", fd, -1, errno);
     /* SO_ERROR uses the GameOS error namespace. */
+    int native = *error;
     switch (*error) {
     case 0: break;
     case NET_ECONNREFUSED: *error = ECONNREFUSED; break;
     case NET_ETIMEDOUT: *error = ETIMEDOUT; break;
     case NET_EHOSTUNREACH: *error = EHOSTUNREACH; break;
     case NET_ENETUNREACH: *error = ENETUNREACH; break;
+    case NET_ENETDOWN: *error = ENETDOWN; break;
+    case NET_ECONNRESET: *error = ECONNRESET; break;
+    case NET_ENOBUFS: *error = ENOBUFS; break;
     default: *error = EIO; break;
     }
+    socket_event("getsockopt SO_ERROR", fd, native ? -1 : 0, *error, native);
     return 0;
 }
 
-static int wait_socket(int fd, short events)
+static int wait_socket(int fd, short events, int64_t deadline, const atomic_bool *stop)
 {
     struct pollfd descriptor = { .fd = fd, .events = events };
-    int ready = ps3_poll(&descriptor, 1, SOCKET_TIMEOUT_MS);
-    if (ready > 0)
-        return 0;
+    int64_t remaining = deadline - sysGetSystemTime();
+    int ready = remaining > 0 ? poll_sockets(&descriptor, 1, (remaining + 999) / 1000, stop) : 0;
+    if (ready > 0) {
+        if (!(descriptor.revents & POLLNVAL))
+            return 0;
+        errno = EBADF;
+    }
     if (ready == 0)
         errno = ETIMEDOUT;
     return -1;
 }
 
+static ssize_t socket_io(int fd, void *buffer, const void *send_buffer, size_t size, int flags)
+{
+    const char *operation = send_buffer ? "send" : "recv";
+    const atomic_bool *stop = socket_stop_flag(fd);
+    _Atomic unsigned char *phase = trace_socket_io(fd);
+    int64_t deadline = 0;
+    while (!io_stop_requested(stop)) {
+        if (phase)
+            atomic_store_explicit(phase, send_buffer ? IO_SEND : IO_RECV, memory_order_relaxed);
+        ssize_t result = send_buffer ? send(fd, send_buffer, size, MSG_DONTWAIT) :
+                                       recv(fd, buffer, size, flags | MSG_DONTWAIT);
+        if (phase)
+            atomic_store_explicit(phase, IO_IDLE, memory_order_relaxed);
+        if (result >= 0)
+            return result;
+        int error = errno;
+        if (error != EAGAIN && error != EWOULDBLOCK && error != EINTR && error != ENOBUFS) {
+            socket_event(operation, fd, -1, error, native_error(-1, error));
+            errno = error;
+            return -1;
+        }
+        if (!deadline)
+            deadline = sysGetSystemTime() + SOCKET_TIMEOUT_MS * 1000LL;
+        if (error == ENOBUFS) {
+            ps3_log(PS3_LOG_TRACE, "%s backpressure fd=%d errno=%d gameos=%d",
+                    operation, fd, error, native_error(-1, error));
+            usleep(1000);
+        }
+        if (wait_socket(fd, send_buffer ? POLLOUT : POLLIN, deadline, stop) < 0) {
+            int saved = errno;
+            if (saved != ECANCELED)
+                socket_event(operation, fd, -1, saved, -1);
+            errno = saved;
+            return -1;
+        }
+    }
+    errno = ECANCELED;
+    return -1;
+}
+
 ssize_t ps3_recv(int fd, void *buffer, size_t size, int flags)
 {
-    if (ps3_stop_requested()) {
-        errno = ECANCELED;
-        return -1;
-    }
-    ssize_t result = recv(fd, buffer, size, flags | MSG_DONTWAIT);
-    if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-        wait_socket(fd, POLLIN) == 0)
-        result = recv(fd, buffer, size, flags | MSG_DONTWAIT);
-    return result;
+    return socket_io(fd, buffer, NULL, size, flags);
 }
 
 ssize_t ps3_send(int fd, const void *buffer, size_t size)
 {
-    if (ps3_stop_requested()) {
-        errno = ECANCELED;
-        return -1;
-    }
-    ssize_t result = send(fd, buffer, size, MSG_DONTWAIT);
-    if (result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
-        wait_socket(fd, POLLOUT) == 0)
-        result = send(fd, buffer, size, MSG_DONTWAIT);
-    return result;
+    return socket_io(fd, NULL, buffer, size, 0);
 }
 
 bool ps3_parse_ipv4(const char *text, struct in_addr *address)
@@ -265,7 +651,30 @@ const char *ps3_inet_ntop(int family, const void *addr, char *text, socklen_t si
 static void thread_main(void *arg)
 {
     struct ps3_thread *thread = arg;
+    unsigned slot = thread->context_slot;
+    struct _reent context;
+    sys_ppu_thread_t id;
+    bool registered = sysThreadGetId(&id) == 0;
+    if (registered) {
+        _REENT_INIT_PTR(&context);
+        worker_contexts[slot].context = &context;
+        atomic_store(&worker_contexts[slot].owner, id);
+        atomic_fetch_add(&registered_contexts, 1);
+    } else {
+        ps3_log(PS3_LOG_INFO, "sysThreadGetId failed for %s", thread->name);
+    }
+    unsigned active = atomic_fetch_add(&active_threads, 1) + 1;
+    ps3_log(PS3_LOG_DEBUG, "thread entry name=%s active=%u", thread->name, active);
     thread->entry(thread->arg);
+    active = atomic_fetch_sub(&active_threads, 1) - 1;
+    ps3_log(PS3_LOG_DEBUG, "thread exit name=%s active=%u", thread->name, active);
+    if (registered) {
+        _reclaim_reent(&context);
+        atomic_store(&worker_contexts[slot].owner, 0);
+        atomic_fetch_sub(&registered_contexts, 1);
+    }
+    atomic_store(&worker_contexts[slot].reserved, false);
+    atomic_store(&thread->finished, true);
     sysThreadExit(0);
 }
 
@@ -274,14 +683,46 @@ int ps3_thread_create(struct ps3_thread *thread, void *(*entry)(void *),
 {
     thread->entry = entry;
     thread->arg = arg;
-    return sysThreadCreate(&thread->id, thread_main, thread, 1001, 128 * 1024,
-                           THREAD_JOINABLE, (char *)name);
+    thread->name = name;
+    atomic_init(&thread->finished, false);
+    unsigned slot;
+    for (slot = 0; slot < sizeof(worker_contexts) / sizeof(worker_contexts[0]); slot++) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&worker_contexts[slot].reserved, &expected, true))
+            break;
+    }
+    if (slot == sizeof(worker_contexts) / sizeof(worker_contexts[0])) {
+        ps3_log(PS3_LOG_INFO, "no free worker contexts name=%s", name);
+        return EAGAIN;
+    }
+    thread->context_slot = slot;
+    const unsigned stack_size = 128 * 1024;
+    int result = sysThreadCreate(&thread->id, thread_main, thread, 1001, stack_size,
+                                 THREAD_JOINABLE, (char *)name);
+    if (result)
+        atomic_store(&worker_contexts[slot].reserved, false);
+    ps3_log(result ? PS3_LOG_INFO : PS3_LOG_DEBUG,
+            "sysThreadCreate name=%s id=%llu stack=%u rc=0x%08x active=%u",
+            name, result ? 0 : (unsigned long long)thread->id, stack_size, (unsigned)result,
+            atomic_load(&active_threads));
+    return result;
 }
 
 int ps3_thread_join(struct ps3_thread *thread)
 {
     uint64_t result;
-    return sysThreadJoin(thread->id, &result);
+    ps3_log(PS3_LOG_DEBUG, "sysThreadJoin requested name=%s id=%llu",
+            thread->name, (unsigned long long)thread->id);
+    int rc = sysThreadJoin(thread->id, &result);
+    ps3_log(rc ? PS3_LOG_INFO : PS3_LOG_DEBUG,
+            "sysThreadJoin name=%s id=%llu rc=0x%08x active=%u",
+            thread->name, (unsigned long long)thread->id, (unsigned)rc, atomic_load(&active_threads));
+    /* A failed join is not evidence that the worker has stopped using its stream. */
+    if (rc) {
+        while (!atomic_load(&thread->finished))
+            usleep(1000);
+    }
+    return rc;
 }
 
 int ps3_mutex_init(sys_lwmutex_t *mutex)

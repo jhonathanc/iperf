@@ -133,8 +133,13 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 	}
 
 #ifdef IPERF_PS3
-	if (setnonblocking(s, 0) < 0)
+	int connect_errno = errno;
+	if (setnonblocking(s, 0) < 0) {
+		if (ret == 0)
+			connect_errno = errno;
 		ret = -1;
+	}
+	errno = connect_errno;
 #else
 	if (timeout != -1 && fcntl(s, F_SETFL, flags) == -1)
 		ret = -1;
@@ -298,7 +303,11 @@ netdial(int domain, int proto, const char *local, const char *bind_dev, int loca
       return -1;
     }
 
-    if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, timeout) < 0 && errno != EINPROGRESS) {
+    if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, timeout) < 0
+#ifndef IPERF_PS3
+        && errno != EINPROGRESS
+#endif
+        ) {
 	saved_errno = errno;
 	close(s);
 	freeaddrinfo(server_res);
@@ -349,6 +358,9 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
 	freeaddrinfo(res);
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_LISTENER);
+#endif
 
     if (bind_dev) {
 #if defined(HAVE_SO_BINDTODEVICE)
@@ -564,6 +576,12 @@ Nrecv_no_select(int fd, char *buf, size_t count, int prot, int sock_opt)
 #endif
 
         if (r < 0) {
+#ifdef IPERF_PS3
+            if (prot == Ptcp && nleft != count)
+                return count - nleft;
+            if (errno == ETIMEDOUT)
+                return 0;
+#endif
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 break;
@@ -689,6 +707,8 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
     while (nleft > 0) {
 #ifdef IPERF_PS3
 	r = ps3_send(fd, buf, nleft);
+        if (prot == Ptcp && r <= 0 && nleft != count && ps3_is_stream_socket(fd))
+            return count - nleft;
 #else
 	r = write(fd, buf, nleft);
 #endif
@@ -705,7 +725,12 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
 		return count - nleft;
 
                 case ENOBUFS :
+#ifdef IPERF_PS3
+                /* ps3_send has already exhausted its bounded poll retries. */
+                return NET_HARDERROR;
+#else
                 return NET_SOFTERROR;
+#endif
 
                 default:
 		return NET_HARDERROR;
@@ -919,7 +944,15 @@ getsockdomain(int sock)
 void
 iperf_sync_close_socket(int sock)
 {
-#ifdef HAVE_SOCKET_SHUTDOWN_SHUT_WR
+#ifdef IPERF_PS3
+    /* Allow a bounded FIN exchange after sending a result or an error. */
+    shutdown(sock, SHUT_WR);
+    struct pollfd fd = { .fd = sock, .events = POLLIN };
+    if (ps3_poll(&fd, 1, 250) > 0) {
+        char buffer[128];
+        recv(sock, buffer, sizeof(buffer), MSG_DONTWAIT);
+    }
+#elif defined(HAVE_SOCKET_SHUTDOWN_SHUT_WR)
     char buffer[128];
     shutdown(sock, SHUT_WR); // Signal that we are done writing
     while (Nread(sock, buffer, sizeof(buffer), 0) > 0); // Read until EOF

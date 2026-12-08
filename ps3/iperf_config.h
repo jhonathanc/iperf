@@ -9,6 +9,14 @@
 
 #include "platform.h"
 #include "version.h"
+#include "log.h"
+
+#define printf(...) ps3_log_printf(__VA_ARGS__)
+#define fprintf(...) ps3_log_fprintf(__VA_ARGS__)
+#define vfprintf(...) ps3_log_vfprintf(__VA_ARGS__)
+#define puts(...) ps3_log_puts(__VA_ARGS__)
+#define fputs(...) ps3_log_fputs(__VA_ARGS__)
+#define perror(...) ps3_log_perror(__VA_ARGS__)
 
 #define PACKAGE_STRING "iperf " IPERF_VERSION
 

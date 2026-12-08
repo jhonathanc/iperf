@@ -545,7 +545,15 @@ iperf_udp_accept(struct iperf_test *test)
      * of the socket to the client.
      */
     len = sizeof(sa_peer);
-    if ((sz = recvfrom(test->prot_listener, &buf, sizeof(buf), 0, (struct sockaddr *) &sa_peer, &len)) < 0) {
+    int recv_flags = 0;
+#ifdef IPERF_PS3
+    recv_flags = MSG_DONTWAIT;
+#endif
+    if ((sz = recvfrom(test->prot_listener, &buf, sizeof(buf), recv_flags, (struct sockaddr *) &sa_peer, &len)) < 0) {
+#ifdef IPERF_PS3
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return PS3_ACCEPT_RETRY;
+#endif
         i_errno = IESTREAMACCEPT;
         return -1;
     }
@@ -554,6 +562,9 @@ iperf_udp_accept(struct iperf_test *test)
         i_errno = IESTREAMACCEPT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
@@ -583,6 +594,9 @@ iperf_udp_accept(struct iperf_test *test)
     if (test->settings->gro)
         iperf_udp_gro(test, s);
 
+#ifdef IPERF_PS3
+    ps3_log_socket_buffers(s);
+#endif
 #if defined(HAVE_SO_MAX_PACING_RATE)
     /* If socket pacing is specified, try it. */
     if (test->settings->fqrate) {
@@ -618,6 +632,9 @@ iperf_udp_accept(struct iperf_test *test)
     FD_CLR(test->prot_listener, &test->read_set); // No control messages from old listener
     test->prot_listener = netannounce(test->settings->domain, Pudp, test->bind_address, test->bind_dev, test->server_port);
     if (test->prot_listener < 0) {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         i_errno = IESTREAMLISTEN;
         return -1;
     }
@@ -628,6 +645,9 @@ iperf_udp_accept(struct iperf_test *test)
     /* Let the client know we're ready "accept" another UDP "stream" */
     buf = UDP_CONNECT_REPLY;
     if (Nwrite(s, (const char *)&buf, sizeof(buf), Pudp) != sizeof(buf)) {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         i_errno = IESTREAMWRITE;
         return -1;
     }
@@ -681,12 +701,14 @@ iperf_udp_connect(struct iperf_test *test)
         i_errno = IESTREAMCONNECT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
     if (rc < 0)
-	/* error */
-	return rc;
+        goto fail;
 
     if (test->settings->gso)
         iperf_udp_gso(test, s);
@@ -707,7 +729,7 @@ iperf_udp_connect(struct iperf_test *test)
 	    test->settings->socket_bufsize = bufsize;
 	    rc = iperf_udp_buffercheck(test, s);
 	    if (rc < 0)
-		return rc;
+		goto fail;
 	}
     }
 
@@ -737,7 +759,7 @@ iperf_udp_connect(struct iperf_test *test)
 
     /* Set common socket options */
     if (iperf_common_sockopts(test, s) < 0) {
-        return -1;
+        goto fail;
     }
 
 #ifdef SO_RCVTIMEO
@@ -758,7 +780,7 @@ iperf_udp_connect(struct iperf_test *test)
     if (Nwrite(s, (const char *)&buf, sizeof(buf), Pudp) != sizeof(buf)) {
         // XXX: Should this be changed to IESTREAMCONNECT?
         i_errno = IESTREAMWRITE;
-        return -1;
+        goto fail;
     }
 
     /*
@@ -776,7 +798,7 @@ iperf_udp_connect(struct iperf_test *test)
 #endif
         if (sz <= 0) {
             i_errno = IESTREAMREAD;
-            return -1;
+            goto fail;
         }
         if (test->debug) {
             printf("Connect received for Socket %d, sz=%d, buf=%x, i=%d, max_len_wait_for_reply=%d\n", s, sz, buf, i, max_len_wait_for_reply);
@@ -786,10 +808,17 @@ iperf_udp_connect(struct iperf_test *test)
 
     if (buf != UDP_CONNECT_REPLY  && buf != LEGACY_UDP_CONNECT_REPLY) {
         i_errno = IESTREAMREAD;
-        return -1;
+        goto fail;
     }
 
     return s;
+
+fail: {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
+        return -1;
+    }
 }
 
 

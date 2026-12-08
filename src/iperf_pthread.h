@@ -12,7 +12,7 @@
 static inline int
 iperf_ps3_cancel_stream(int socket)
 {
-    shutdown(socket, SHUT_RDWR);
+    ps3_cancel_socket(socket);
     return 0;
 }
 #define iperf_stream_cancel(sp) iperf_ps3_cancel_stream((sp)->socket)

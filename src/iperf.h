@@ -223,6 +223,9 @@ struct iperf_stream
     int thread_created;
 #ifdef IPERF_PS3
     atomic_int done;
+    atomic_int io_error;
+    int io_errno;
+    int64_t io_error_time;
 #else
     int       done;
 #endif
@@ -251,15 +254,25 @@ struct iperf_stream
      * for udp measurements - This can be a structure outside stream, and
      * stream can have a pointer to this
      */
+#ifdef IPERF_PS3
+    _Atomic int64_t packet_count;
+#else
     int64_t   packet_count;
+#endif
     int64_t   peer_packet_count;
     int64_t   peer_omitted_packet_count;
     int64_t   omitted_packet_count;
+#ifdef IPERF_PS3
+    _Atomic double jitter;
+    _Atomic int64_t outoforder_packets;
+    _Atomic int64_t cnt_error;
+#else
     double    jitter;
-    double    prev_transit;
     int64_t   outoforder_packets;
-    int64_t   omitted_outoforder_packets;
     int64_t   cnt_error;
+#endif
+    double    prev_transit;
+    int64_t   omitted_outoforder_packets;
     int64_t   omitted_cnt_error;
     uint64_t  target;
 

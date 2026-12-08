@@ -492,6 +492,9 @@ iperf_set_test_state(struct iperf_test *ipt, signed char state)
                      state, state_to_text(state), ipt->state, state_to_text(ipt->state));
     }
     ipt->state = state;
+#ifdef IPERF_PS3
+    ps3_log_state(state);
+#endif
 }
 
 void
@@ -1461,7 +1464,7 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
                 // XXX: This is a socket buffer, not specific to TCP
 		// Do sanity checks as double-precision floating point
 		// to avoid possible integer overflows.
-                farg = unit_atof(optarg);
+                farg = unit_atof_socket_buffer(optarg);
                 if (i_errno != 0) {
                     return -1;
                 }
@@ -2207,6 +2210,38 @@ iperf_check_total_rate(struct iperf_test *test, iperf_size_t last_interval_bytes
     }
 }
 
+#ifdef IPERF_PS3
+static void
+record_stream_error(struct iperf_stream *sp, int code)
+{
+    if (sp->done || sp->test->done || ps3_stop_requested())
+        return;
+    sp->io_errno = errno;
+    sp->io_error_time = sysGetSystemTime();
+    atomic_store(&sp->io_error, code);
+    ps3_log(PS3_LOG_INFO, "stream failed id=%d fd=%d i_errno=%d errno=%d (%s)",
+            sp->id, sp->socket, code, sp->io_errno, strerror(sp->io_errno));
+}
+
+int
+iperf_ps3_stream_error(struct iperf_test *test)
+{
+    if (test->state != TEST_RUNNING || test->done)
+        return 0;
+    struct iperf_stream *sp;
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        int code = atomic_load(&sp->io_error);
+        /* Give an in-flight TEST_END precedence over a closing data socket. */
+        if (code && sysGetSystemTime() - sp->io_error_time >= 250000) {
+            i_errno = code;
+            errno = sp->io_errno;
+            return -1;
+        }
+    }
+    return 0;
+}
+#endif
+
 int
 iperf_send_mt(struct iperf_stream *sp)
 {
@@ -2253,10 +2288,10 @@ iperf_send_mt(struct iperf_stream *sp)
             if (r == NET_SOFTERROR)
                 break;
 #ifdef IPERF_PS3
-            if (sp->done || test->done || ps3_stop_requested())
-                return r;
-#endif
+            record_stream_error(sp, IESTREAMWRITE);
+#else
             i_errno = IESTREAMWRITE;
+#endif
             return r;
         }
         test->bytes_sent += r;
@@ -2289,10 +2324,11 @@ iperf_recv_mt(struct iperf_stream *sp)
 
 	    if ((r = sp->rcv(sp)) < 0) {
 #ifdef IPERF_PS3
-		if (r == NET_SOFTERROR || sp->done || test->done || ps3_stop_requested())
-		    return r;
-#endif
+                if (r != NET_SOFTERROR)
+                    record_stream_error(sp, IESTREAMREAD);
+#else
 		i_errno = IESTREAMREAD;
+#endif
 		return r;
 	    }
 
@@ -2400,6 +2436,12 @@ iperf_exchange_parameters(struct iperf_test *test)
         if (get_parameters(test) < 0) {
             return -1;
         }
+#ifdef IPERF_PS3
+        ps3_log(PS3_LOG_INFO, "session parameters role=server protocol=%s streams=%d reverse=%d bidirectional=%d duration=%d omit=%d block=%d window=%d mss=%d bytes=%" PRIu64 " blocks=%" PRIu64,
+                test->protocol->name, test->num_streams, test->reverse, test->bidirectional,
+                test->duration, test->omit, test->settings->blksize, test->settings->socket_bufsize,
+                test->settings->mss, (uint64_t)test->settings->bytes, (uint64_t)test->settings->blocks);
+#endif
 
 #if defined(HAVE_SSL)
         if (test_is_authorized(test) < 0){
@@ -3958,10 +4000,17 @@ iperf_stats_callback(struct iperf_test *test)
     temp.pmtu = 0;
     SLIST_FOREACH(sp, &test->streams, streams) {
         rp = sp->result;
+#ifdef IPERF_PS3
+        iperf_size_t sent = atomic_exchange(&rp->bytes_sent_this_interval, 0);
+        iperf_size_t received = atomic_exchange(&rp->bytes_received_this_interval, 0);
+        temp.bytes_transferred = sp->sender ? sent : received;
+        total_interval_bytes_transferred += sent + received;
+#else
 	temp.bytes_transferred = sp->sender ? rp->bytes_sent_this_interval : rp->bytes_received_this_interval;
 
         // Total bytes transferred this interval
 	total_interval_bytes_transferred += rp->bytes_sent_this_interval + rp->bytes_received_this_interval;
+#endif
 
 	irp = TAILQ_LAST(&rp->interval_results, irlisthead);
         /* result->end_time contains timestamp of previous interval */
@@ -4056,7 +4105,9 @@ iperf_stats_callback(struct iperf_test *test)
 #endif /* HAVE_SCTP_H */
 
         add_to_interval_list(rp, &temp);
+#ifndef IPERF_PS3
         rp->bytes_sent_this_interval = rp->bytes_received_this_interval = 0;
+#endif
     }
 
     /* Verify that total server's throughput is not above specified limit */
@@ -5063,6 +5114,13 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     }
 
     memset(sp, 0, sizeof(struct iperf_stream));
+#ifdef IPERF_PS3
+    atomic_init(&sp->io_error, 0);
+    atomic_init(&sp->packet_count, 0);
+    atomic_init(&sp->jitter, 0.0);
+    atomic_init(&sp->outoforder_packets, 0);
+    atomic_init(&sp->cnt_error, 0);
+#endif
 
     sp->sender = sender;
     sp->test = test;
