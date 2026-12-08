@@ -131,7 +131,7 @@ iperf_tcp_accept(struct iperf_test * test)
     struct sockaddr_storage addr;
 
     len = sizeof(addr);
-    if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+    if ((s = iperf_socket_accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
         i_errno = IESTREAMCONNECT;
         return -1;
     }
@@ -243,6 +243,7 @@ iperf_tcp_listen(struct iperf_test *test)
                 return -1;
             }
         }
+#ifdef TCP_MAXSEG
         // XXX: Setting MSS is very buggy!
         if ((opt = test->settings->mss)) {
             if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
@@ -254,6 +255,7 @@ iperf_tcp_listen(struct iperf_test *test)
                 return -1;
             }
         }
+#endif
         if ((opt = test->settings->socket_bufsize)) {
             if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
 		saved_errno = errno;
@@ -425,6 +427,7 @@ iperf_tcp_connect(struct iperf_test *test)
             return -1;
         }
     }
+#ifdef TCP_MAXSEG
     if ((opt = test->settings->mss)) {
         if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
 	    saved_errno = errno;
@@ -435,6 +438,7 @@ iperf_tcp_connect(struct iperf_test *test)
             return -1;
         }
     }
+#endif
     if ((opt = test->settings->socket_bufsize)) {
         if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
 	    saved_errno = errno;

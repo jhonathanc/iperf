@@ -24,7 +24,7 @@
  * This code is distributed under a BSD style license, see the LICENSE
  * file for complete information.
  */
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include <stdio.h>
 #include <unistd.h>
@@ -68,6 +68,7 @@
 #endif /* HAVE_POLL_H */
 
 #include "iperf.h"
+#include "iperf_api.h"
 #include "iperf_util.h"
 #include "net.h"
 #include "timer.h"
@@ -91,24 +92,36 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
     int timeout)
 {
 	struct pollfd pfd;
-	socklen_t optlen;
-	int flags, optval;
+	int optval;
 	int ret;
 
+#ifdef IPERF_PS3
+	if (timeout == -1)
+		timeout = 5000;
+	if (setnonblocking(s, 1) < 0)
+		return -1;
+#else
+	socklen_t optlen;
+	int flags;
 	flags = 0;
 	if (timeout != -1) {
 		flags = fcntl(s, F_GETFL, 0);
 		if (fcntl(s, F_SETFL, flags | O_NONBLOCK) == -1)
 			return -1;
 	}
+#endif
 
 	if ((ret = connect(s, name, namelen)) != 0 && errno == EINPROGRESS) {
 		pfd.fd = s;
 		pfd.events = POLLOUT;
 		if ((ret = poll(&pfd, 1, timeout)) == 1) {
+#ifdef IPERF_PS3
+			if ((ret = ps3_connect_error(s, &optval)) == 0) {
+#else
 			optlen = sizeof(optval);
 			if ((ret = getsockopt(s, SOL_SOCKET, SO_ERROR,
 			    &optval, &optlen)) == 0) {
+#endif
 				errno = optval;
 				ret = optval == 0 ? 0 : -1;
 			}
@@ -119,8 +132,13 @@ timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
 			ret = -1;
 	}
 
+#ifdef IPERF_PS3
+	if (setnonblocking(s, 0) < 0)
+		ret = -1;
+#else
 	if (timeout != -1 && fcntl(s, F_SETFL, flags) == -1)
 		ret = -1;
+#endif
 
 	return (ret);
 }
@@ -229,11 +247,15 @@ create_socket(int domain, int type, int proto, const char *local, const char *bi
 	/* IPv4 */
 	if (server_res->ai_family == AF_INET) {
 	    struct sockaddr_in *lcladdr = (struct sockaddr_in *) &lcl;
+#ifdef IPERF_PS3
+	    *lcladdr = (struct sockaddr_in){ .sin_len = sizeof(*lcladdr) };
+#endif
 	    lcladdr->sin_family = AF_INET;
 	    lcladdr->sin_port = htons(local_port);
 	    lcladdr->sin_addr.s_addr = INADDR_ANY;
 	    addrlen = sizeof(struct sockaddr_in);
 	}
+#ifndef IPERF_PS3
 	/* IPv6 */
 	else if (server_res->ai_family == AF_INET6) {
 	    struct sockaddr_in6 *lcladdr = (struct sockaddr_in6 *) &lcl;
@@ -242,6 +264,7 @@ create_socket(int domain, int type, int proto, const char *local, const char *bi
 	    lcladdr->sin6_addr = in6addr_any;
 	    addrlen = sizeof(struct sockaddr_in6);
 	}
+#endif
 	/* Unknown protocol */
 	else {
 	    close(s);
@@ -444,10 +467,14 @@ Nrecv(int fd, char *buf, size_t count, int prot, int sock_opt)
     }
 
     while (nleft > 0) {
+#ifdef IPERF_PS3
+        r = ps3_recv(fd, buf, nleft, sock_opt);
+#else
         if (sock_opt)
             r = recv(fd, buf, nleft, sock_opt);
         else
             r = read(fd, buf, nleft);
+#endif
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -523,10 +550,18 @@ Nrecv_no_select(int fd, char *buf, size_t count, int prot, int sock_opt)
     register size_t nleft = count;
 
     while (nleft > 0) {
+#ifdef IPERF_PS3
+        r = ps3_recv(fd, buf, nleft, sock_opt);
+        if (prot == Pudp && r >= 0)
+            return r;
+        if (prot == Ptcp && r == 0 && nleft == count)
+            return NET_SOFTERROR;
+#else
         if (sock_opt)
             r = recv(fd, buf, nleft, sock_opt);
         else
             r = read(fd, buf, nleft);
+#endif
 
         if (r < 0) {
             /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
@@ -652,7 +687,11 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
     register size_t nleft = count;
 
     while (nleft > 0) {
+#ifdef IPERF_PS3
+	r = ps3_send(fd, buf, nleft);
+#else
 	r = write(fd, buf, nleft);
+#endif
 	if (r < 0) {
 	    switch (errno) {
 		case EINTR:
@@ -837,6 +876,9 @@ Nsendfile(int fromfd, int tofd, const char *buf, size_t count)
 int
 setnonblocking(int fd, int nonblocking)
 {
+#ifdef IPERF_PS3
+    return setsockopt(fd, SOL_SOCKET, SO_NBIO, &nonblocking, sizeof(nonblocking));
+#else
     int flags, newflags;
 
     flags = fcntl(fd, F_GETFL, 0);
@@ -854,6 +896,7 @@ setnonblocking(int fd, int nonblocking)
 	    return -1;
 	}
     return 0;
+#endif
 }
 
 /****************************************************************************/

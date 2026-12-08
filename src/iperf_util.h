@@ -27,7 +27,7 @@
 #ifndef __IPERF_UTIL_H
 #define __IPERF_UTIL_H
 
-#include "iperf_config.h"
+#include <iperf_config.h>
 #include "cjson.h"
 #include <sys/select.h>
 #include <stddef.h>
@@ -36,7 +36,7 @@ int readentropy(void *out, size_t outsize);
 
 void fill_with_repeating_pattern(void *out, size_t outsize);
 
-void make_cookie(char *);
+int make_cookie(const char *);
 
 int is_closed(int);
 

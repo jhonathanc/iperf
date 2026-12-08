@@ -28,10 +28,35 @@
 
 #include <stddef.h>
 
-#include "iperf_config.h"
+#include <iperf_config.h>
 #include "iperf_time.h"
 
-#ifdef HAVE_CLOCK_GETTIME
+#if defined(IPERF_PS3)
+
+#include <lv2/systime.h>
+#include <sys/time.h>
+
+int
+iperf_time_now(struct iperf_time *now)
+{
+    uint64_t usecs = sysGetSystemTime();
+    now->secs = usecs / 1000000;
+    now->usecs = usecs % 1000000;
+    return 0;
+}
+
+int
+iperf_time_now_wallclock(struct iperf_time *now)
+{
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) < 0)
+        return -1;
+    now->secs = tv.tv_sec;
+    now->usecs = tv.tv_usec;
+    return 0;
+}
+
+#elif defined(HAVE_CLOCK_GETTIME)
 
 #include <time.h>
 

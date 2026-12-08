@@ -70,6 +70,7 @@ iperf_server_worker_run(void *s) {
     struct iperf_stream *sp = (struct iperf_stream *) s;
     struct iperf_test *test = sp->test;
 
+#ifndef IPERF_PS3
     /* Blocking signal to make sure that signal will be handled by main thread */
     sigset_t set;
     sigemptyset(&set);
@@ -90,6 +91,7 @@ iperf_server_worker_run(void *s) {
     /* Allow this thread to be cancelled even if it's in a syscall */
     pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+#endif
 
     while (! (test->done) && ! (sp->done)) {
         if (sp->sender) {
@@ -159,7 +161,7 @@ iperf_accept(struct iperf_test *test)
     struct sockaddr_storage addr;
 
     len = sizeof(addr);
-    if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+    if ((s = iperf_socket_accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
         i_errno = IEACCEPT;
         return ret;
     }
@@ -235,18 +237,41 @@ iperf_accept(struct iperf_test *test)
 
 
 /**************************************************************************/
+#ifdef IPERF_PS3
+static void
+stop_ps3_streams(struct iperf_test *test)
+{
+    struct iperf_stream *sp;
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        sp->done = 1;
+        if (sp->thread_created) {
+            iperf_stream_cancel(sp);
+            iperf_stream_join(sp);
+            sp->thread_created = 0;
+        }
+    }
+}
+#endif
+
 int
 iperf_handle_message_server(struct iperf_test *test)
 {
     int rval;
+#ifndef IPERF_PS3
     struct iperf_stream *sp;
+#endif
 
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "Reading new State from the Client - current state is %d-%s\n", test->state, state_to_text(test->state));
     }
 
     // XXX: Need to rethink how this behaves to fit API
+#ifdef IPERF_PS3
+    signed char state;
+    if ((rval = Nread(test->ctrl_sck, (char *)&state, sizeof(state), Ptcp)) <= 0) {
+#else
     if ((rval = Nread(test->ctrl_sck, (char*) &test->state, sizeof(signed char), Ptcp)) <= 0) {
+#endif
         if (rval == 0) {
             iperf_err(test, "the client has unexpectedly closed the connection");
             i_errno = IECTRLCLOSE;
@@ -258,6 +283,9 @@ iperf_handle_message_server(struct iperf_test *test)
         }
     }
 
+#ifdef IPERF_PS3
+    test->state = state;
+#endif
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "State change: server received and changed State to %d-%s\n", test->state, state_to_text(test->state));
     }
@@ -267,13 +295,18 @@ iperf_handle_message_server(struct iperf_test *test)
             break;
         case TEST_END:
             test->done = 1;
+#ifdef IPERF_PS3
+            stop_ps3_streams(test);
+#endif
             cpu_util(test->cpu_util);
             test->stats_callback(test);
+#ifndef IPERF_PS3
             SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
                 close(sp->socket);
             }
+#endif
             test->reporter_callback(test);
             if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
                 return -1;
@@ -288,6 +321,9 @@ iperf_handle_message_server(struct iperf_test *test)
             break;
         case CLIENT_TERMINATE:
             i_errno = IECLIENTTERM;
+#ifdef IPERF_PS3
+            stop_ps3_streams(test);
+#endif
 
 	    // Temporarily be in DISPLAY_RESULTS phase so we can get
 	    // ending summary statistics.
@@ -299,11 +335,13 @@ iperf_handle_message_server(struct iperf_test *test)
 
             // XXX: Remove this line below!
 	    iperf_err(test, "the client has terminated");
+#ifndef IPERF_PS3
             SLIST_FOREACH(sp, &test->streams, streams) {
                 FD_CLR(sp->socket, &test->read_set);
                 FD_CLR(sp->socket, &test->write_set);
                 close(sp->socket);
             }
+#endif
             iperf_set_test_state(test, IPERF_DONE);
             break;
         default:
@@ -339,8 +377,8 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
     SLIST_FOREACH(sp, &test->streams, streams) {
         sp->done = 1;
         if (sp->thread_created == 1) {
-            if (pthread_cancel(sp->thr) == 0)
-                pthread_join(sp->thr, NULL);
+            if (iperf_stream_cancel(sp) == 0)
+                iperf_stream_join(sp);
             sp->thread_created = 0;
         }
     }
@@ -489,13 +527,13 @@ cleanup_server(struct iperf_test *test)
         int rc;
         sp->done = 1;
         if (sp->thread_created == 1) {
-            rc = pthread_cancel(sp->thr);
+            rc = iperf_stream_cancel(sp);
             if (rc != 0 && rc != ESRCH) {
                 i_errno = IEPTHREADCANCEL;
                 errno = rc;
                 iperf_err(test, "cleanup_server in pthread_cancel - %s", iperf_strerror(i_errno));
             }
-            rc = pthread_join(sp->thr, NULL);
+            rc = iperf_stream_join(sp);
             if (rc != 0 && rc != ESRCH) {
                 i_errno = IEPTHREADJOIN;
                 errno = rc;
@@ -789,6 +827,7 @@ iperf_run_server(struct iperf_test *test)
 		    /* apply other common socket options */
                     if (iperf_common_sockopts(test, s) < 0)
                     {
+                        close(s);
                         cleanup_server(test);
                         return -1;
                     }
@@ -882,6 +921,7 @@ iperf_run_server(struct iperf_test *test)
                         if (flag != -1) {
                             sp = iperf_new_stream(test, s, flag);
                             if (!sp) {
+                                close(s);
                                 cleanup_server(test);
                                 return -1;
                             }
@@ -961,14 +1001,20 @@ iperf_run_server(struct iperf_test *test)
 		    }
 
                     /* Create and spin up threads */
+#ifndef IPERF_PS3
                     pthread_attr_t attr;
                     if (pthread_attr_init(&attr) != 0) {
                         i_errno = IEPTHREADATTRINIT;
                         cleanup_server(test);
                     };
+#endif
 
                     SLIST_FOREACH(sp, &test->streams, streams) {
+#ifdef IPERF_PS3
+                        if (ps3_thread_create(&sp->thr, iperf_server_worker_run, sp, "iperf stream") != 0) {
+#else
                         if (pthread_create(&(sp->thr), &attr, &iperf_server_worker_run, sp) != 0) {
+#endif
                             i_errno = IEPTHREADCREATE;
                             cleanup_server(test);
                             return -1;
@@ -981,10 +1027,12 @@ iperf_run_server(struct iperf_test *test)
                     if (test->debug_level >= DEBUG_LEVEL_INFO) {
                         iperf_printf(test, "All threads created\n");
                     }
+#ifndef IPERF_PS3
                     if (pthread_attr_destroy(&attr) != 0) {
                         i_errno = IEPTHREADATTRDESTROY;
                         cleanup_server(test);
                     };
+#endif
 
                     /* Reset receive-progress baseline after workers are ready */
                     last_receive_blocks = test->blocks_received;

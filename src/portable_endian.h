@@ -14,6 +14,11 @@
 
 #	include <endian.h>
 
+#elif defined(IPERF_PS3)
+
+#	define htobe64(x) (x)
+#	define be64toh(x) (x)
+
 #elif defined(HAVE_ENDIAN_H)
 #	include <endian.h>
 

@@ -77,7 +77,7 @@
  * -------------------------------------------------------------------
  * Strings and other stuff that is locale specific.
  * ------------------------------------------------------------------- */
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include "version.h"
 

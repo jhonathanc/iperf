@@ -29,7 +29,7 @@
 #endif
 #define __USE_GNU
 
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,8 +48,10 @@
 #include <netdb.h>
 #include <stdint.h>
 #include <sys/time.h>
+#ifndef IPERF_PS3
 #include <sys/resource.h>
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -968,11 +970,13 @@ iperf_on_connect(struct iperf_test *test)
 {
     const char* rfc1123_fmt = "%a, %d %b %Y %H:%M:%S %Z";
     char now_str[100];
-    char ipr[INET6_ADDRSTRLEN];
-    int port;
-    struct sockaddr_storage sa;
+    char ipr[IPERF_ADDRESS_STRLEN] = "?";
+    int port = 0;
+    struct sockaddr_storage sa = {0};
     struct sockaddr_in *sa_inP;
+#ifndef IPERF_PS3
     struct sockaddr_in6 *sa_in6P;
+#endif
     socklen_t len;
     struct iperf_time now;
     time_t now_secs;
@@ -1003,11 +1007,14 @@ iperf_on_connect(struct iperf_test *test)
 	    sa_inP = (struct sockaddr_in *) &sa;
             inet_ntop(AF_INET, &sa_inP->sin_addr, ipr, sizeof(ipr));
 	    port = ntohs(sa_inP->sin_port);
-        } else {
+        }
+#ifndef IPERF_PS3
+        else {
 	    sa_in6P = (struct sockaddr_in6 *) &sa;
             inet_ntop(AF_INET6, &sa_in6P->sin6_addr, ipr, sizeof(ipr));
 	    port = ntohs(sa_in6P->sin6_port);
         }
+#endif
 	if (mapped_v4_to_regular_v4(ipr)) {
 	    iperf_set_mapped_v4(test, 1);
 	}
@@ -1062,7 +1069,9 @@ iperf_on_test_finish(struct iperf_test *test)
  */
 int
 iperf_parse_hostname(struct iperf_test *test, char *spec, char **p, char **p1) {
+#ifndef IPERF_PS3
     struct in6_addr ipv6_addr;
+#endif
 
     // Format is <addr>[%<device>]
     if ((*p = strtok(spec, "%")) != NULL &&
@@ -1072,6 +1081,7 @@ iperf_parse_hostname(struct iperf_test *test, char *spec, char **p, char **p1) {
          * If an IPv6 literal for a link-local address, then
          * tell the caller to leave the "%" in the hostname.
          */
+#ifndef IPERF_PS3
         if (inet_pton(AF_INET6, *p, &ipv6_addr) == 1 &&
             IN6_IS_ADDR_LINKLOCAL(&ipv6_addr)) {
             if (test->debug) {
@@ -1083,7 +1093,9 @@ iperf_parse_hostname(struct iperf_test *test, char *spec, char **p, char **p1) {
          * Other kind of address or FQDN. The interface name after
          * "%" is a shorthand for --bind-dev.
          */
-        else {
+        else
+#endif
+        {
             if (test->debug) {
                 iperf_printf(test, "p %s p1 %s\n", *p, *p1);
             }
@@ -2240,6 +2252,10 @@ iperf_send_mt(struct iperf_stream *sp)
         if ((r = sp->snd(sp)) < 0) {
             if (r == NET_SOFTERROR)
                 break;
+#ifdef IPERF_PS3
+            if (sp->done || test->done || ps3_stop_requested())
+                return r;
+#endif
             i_errno = IESTREAMWRITE;
             return r;
         }
@@ -2272,6 +2288,10 @@ iperf_recv_mt(struct iperf_stream *sp)
     struct iperf_test *test = sp->test;
 
 	    if ((r = sp->rcv(sp)) < 0) {
+#ifdef IPERF_PS3
+		if (r == NET_SOFTERROR || sp->done || test->done || ps3_stop_requested())
+		    return r;
+#endif
 		i_errno = IESTREAMREAD;
 		return r;
 	    }
@@ -2580,7 +2600,11 @@ get_parameters(struct iperf_test *test)
             }
         }
         if ((j_p = iperf_cJSON_GetObjectItemType(j, "sctp", cJSON_True)) != NULL)
+#ifdef IPERF_PS3
+            r = set_protocol(test, Psctp);
+#else
             set_protocol(test, Psctp);
+#endif
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "omit", cJSON_Number)) != NULL){
             if (j_p->valueint < 0  || j_p->valueint > MAX_OMIT_TIME){
                 i_errno = IEOMIT;
@@ -2624,7 +2648,11 @@ get_parameters(struct iperf_test *test)
             }
         }
 	if ((j_p = iperf_cJSON_GetObjectItemType(j, "MSS", cJSON_Number)) != NULL){
-            if (j_p->valueint < 0  || j_p->valueint > MAX_MSS) {
+            if (j_p->valueint < 0  || j_p->valueint > MAX_MSS
+#ifndef TCP_MAXSEG
+                || j_p->valueint != 0
+#endif
+               ) {
                 i_errno = IEMSS;
                 r = -1;
             } else {
@@ -3328,8 +3356,8 @@ add_to_interval_list(struct iperf_stream_result * rp, struct iperf_interval_resu
 void
 connect_msg(struct iperf_stream *sp)
 {
-    char ipl[INET6_ADDRSTRLEN], ipr[INET6_ADDRSTRLEN];
-    int lport, rport;
+    char ipl[IPERF_ADDRESS_STRLEN] = "?", ipr[IPERF_ADDRESS_STRLEN] = "?";
+    int lport = 0, rport = 0;
 
     if (getsockdomain(sp->socket) == AF_INET) {
         inet_ntop(AF_INET, (void *) &((struct sockaddr_in *) &sp->local_addr)->sin_addr, ipl, sizeof(ipl));
@@ -3338,7 +3366,9 @@ connect_msg(struct iperf_stream *sp)
 	mapped_v4_to_regular_v4(ipr);
         lport = ntohs(((struct sockaddr_in *) &sp->local_addr)->sin_port);
         rport = ntohs(((struct sockaddr_in *) &sp->remote_addr)->sin_port);
-    } else {
+    }
+#ifndef IPERF_PS3
+    else {
         inet_ntop(AF_INET6, (void *) &((struct sockaddr_in6 *) &sp->local_addr)->sin6_addr, ipl, sizeof(ipl));
 	mapped_v4_to_regular_v4(ipl);
         inet_ntop(AF_INET6, (void *) &((struct sockaddr_in6 *) &sp->remote_addr)->sin6_addr, ipr, sizeof(ipr));
@@ -3346,6 +3376,7 @@ connect_msg(struct iperf_stream *sp)
         lport = ntohs(((struct sockaddr_in6 *) &sp->local_addr)->sin6_port);
         rport = ntohs(((struct sockaddr_in6 *) &sp->remote_addr)->sin6_port);
     }
+#endif
 
     if (sp->test->json_output)
         cJSON_AddItemToArray(sp->test->json_connected, iperf_json_printf("socket: %d  local_host: %s  local_port: %d  remote_host: %s  remote_port: %d", (int64_t) sp->socket, ipl, (int64_t) lport, ipr, (int64_t) rport));
@@ -3360,7 +3391,6 @@ struct iperf_test *
 iperf_new_test()
 {
     struct iperf_test *test;
-    int rc;
 
     /* Do not use errno & i_errno from previous (client) test, for error cases that do not set them.
      * E.g. i_errno when using the library and preveusely the client receive illegal parameter from the server.
@@ -3377,6 +3407,14 @@ iperf_new_test()
     memset(test, 0, sizeof(struct iperf_test));
 
     /* Initialize mutex for printing output */
+#ifdef IPERF_PS3
+    if (ps3_mutex_init(&test->print_mutex) != 0) {
+        free(test);
+        i_errno = IENEWTEST;
+        return NULL;
+    }
+#else
+    int rc;
     pthread_mutexattr_t mutexattr;
     pthread_mutexattr_init(&mutexattr);
     rc = pthread_mutexattr_settype(&mutexattr, PTHREAD_MUTEX_ERRORCHECK);
@@ -3390,9 +3428,11 @@ iperf_new_test()
     }
 
     pthread_mutexattr_destroy(&mutexattr);
+#endif
 
     test->settings = (struct iperf_settings *) malloc(sizeof(struct iperf_settings));
     if (!test->settings) {
+        pthread_mutex_destroy(&test->print_mutex);
         free(test);
 	i_errno = IENEWTEST;
 	return NULL;
@@ -3401,6 +3441,7 @@ iperf_new_test()
 
     test->bitrate_limit_intervals_traffic_bytes = (iperf_size_t *) malloc(sizeof(iperf_size_t) * MAX_INTERVAL);
     if (!test->bitrate_limit_intervals_traffic_bytes) {
+        pthread_mutex_destroy(&test->print_mutex);
         free(test->settings);
         free(test);
 	i_errno = IENEWTEST;
@@ -3528,7 +3569,6 @@ iperf_defaults(struct iperf_test *testp)
 
     udp = protocol_new();
     if (!udp) {
-        protocol_free(tcp);
         return -1;
     }
 
@@ -4963,7 +5003,11 @@ iperf_free_stream(struct iperf_stream *sp)
     struct iperf_interval_results *irp, *nirp;
 
     /* XXX: need to free interval list too! */
+#ifdef IPERF_PS3
+    free(sp->buffer);
+#else
     munmap(sp->buffer, sp->test->settings->blksize);
+#endif
     if (sp->buffer_fd >= 0) {
         close(sp->buffer_fd);
         sp->buffer_fd = -1;
@@ -4988,6 +5032,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     int ret = 0;
     int size;
 
+#ifndef IPERF_PS3
     char template[1024];
     if (test->tmp_template) {
         snprintf(template, sizeof(template) / sizeof(char), "%s", test->tmp_template);
@@ -5009,6 +5054,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         }
         snprintf(template, sizeof(template) / sizeof(char), "%s/iperf3.XXXXXX", tempdir);
     }
+#endif
 
     sp = (struct iperf_stream *) malloc(sizeof(struct iperf_stream));
     if (!sp) {
@@ -5031,6 +5077,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     TAILQ_INIT(&sp->result->interval_results);
 
     /* Create and randomize the buffer */
+#ifndef IPERF_PS3
     sp->buffer_fd = mkstemp(template);
     if (sp->buffer_fd == -1) {
         i_errno = IECREATESTREAM;
@@ -5040,6 +5087,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         i_errno = IECREATESTREAM;
         goto err_exit_close_buffer;
     }
+#endif
     size = test->settings->blksize;
     if (test->protocol->id == Pudp && test->settings->gso && (size < test->settings->gso_bf_size))
         size = test->settings->gso_bf_size;
@@ -5047,6 +5095,14 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         size = test->settings->gro_bf_size;
     if (sp->test->debug)
         printf("Buffer %d bytes\n", size);
+#ifdef IPERF_PS3
+    sp->buffer_fd = -1;
+    sp->buffer = malloc(size);
+    if (!sp->buffer) {
+        i_errno = IECREATESTREAM;
+        goto err_exit_free_result;
+    }
+#else
     if (ftruncate(sp->buffer_fd, size) < 0) {
         i_errno = IECREATESTREAM;
         goto err_exit_close_buffer;
@@ -5056,6 +5112,7 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
         i_errno = IECREATESTREAM;
         goto err_exit_close_buffer;
     }
+#endif
     sp->pending_size = 0;
 
     /* Set socket */
@@ -5080,8 +5137,11 @@ iperf_new_stream(struct iperf_test *test, int s, int sender)
     /* Initialize stream */
     if (test->repeating_payload)
         fill_with_repeating_pattern(sp->buffer, test->settings->blksize);
-    else
+    else {
         ret = readentropy(sp->buffer, test->settings->blksize);
+        if (ret < 0)
+            i_errno = IECREATESTREAM;
+    }
 
     if ((ret < 0) || (iperf_init_stream(sp, test) < 0)) {
         goto err_exit_close_diskfile;
@@ -5096,9 +5156,13 @@ err_exit_close_diskfile:
         close(sp->diskfile_fd);
     }
 err_exit_munmap_buffer:
+#ifdef IPERF_PS3
+    free(sp->buffer);
+#else
     munmap(sp->buffer, sp->test->settings->blksize);
 err_exit_close_buffer:
     close(sp->buffer_fd);
+#endif
 err_exit_free_result:
     free(sp->result);
 err_exit_free_sp:
