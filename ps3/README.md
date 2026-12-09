@@ -19,6 +19,20 @@ O runtime de 2020 contorna uma falha de abertura antes de `main()` observada
 com versões mais recentes do PSL1GHT no PS3HEN.
 [Notas de compatibilidade do PS3 Health](https://github.com/lucasdaddiego/ps3-health#build-from-source)
 
+### Compilar no GitHub Actions
+
+Em **Actions → PS3 packages → Run workflow**, inicie a compilação.
+Ao final, baixe o artefato **iperf3-ps3** com os pacotes
+`iperf3-hen.pkg` e `iperf3-cfw.pkg`, o SELF para depuração no DEX
+e o arquivo de verificação `SHA256SUMS`. O workflow também roda
+quando arquivos do porte ou do núcleo mudam em um pull request para
+`master` ou em um push nessa branch.
+
+A compilação roda na imagem PS3 do ScummVM fixada por digest. A imagem
+fornece o PS3Aqua e o PSL1GHT para o aplicativo. O script verifica o
+SHA-256 da distribuição pública do GCC 7.2 antes de usá-la para compilar
+o runtime HEN. O Makefile verifica a revisão de 2020 separadamente.
+
 ## Controles
 
 | Botão | Ação |

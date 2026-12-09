@@ -1,0 +1,42 @@
+name: PS3 packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/ps3.yml'
+      - 'configure'
+      - 'ps3/**'
+      - 'src/**'
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/ps3.yml'
+      - 'configure'
+      - 'ps3/**'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    container:
+      # ScummVM PS3 image with PS3Aqua GCC 7.5 and PSL1GHT af9d3d9.
+      image: docker.io/scummvm/dockerized-toolchains@sha256:e048dd674eddabbe3b5b09bb090f4b2ceebf1f1abf8e7e8156f98fa305cde577
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - name: Build CFW and HEN packages
+        run: bash ps3/build-ci.sh
+      - name: Upload packages and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iperf3-ps3
+          path: ps3/build/ci/artifacts/
+          if-no-files-found: error
