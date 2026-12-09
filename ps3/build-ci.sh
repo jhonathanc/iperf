@@ -28,14 +28,11 @@ if [[ $("$classic/ppu/bin/ppu-gcc" -dumpfullversion) != 7.2.0 ]]; then
 fi
 
 jobs=$(nproc)
-make -j "$jobs" BUILD=build/ci/cfw
 make -j "$jobs" hen HEN_BUILD=build/ci/hen HEN_PS3DEV="$classic"
 
 artifacts=build/ci/artifacts
-install -D -m 644 build/ci/cfw/iperf3.pkg "$artifacts/iperf3-cfw.pkg"
-install -D -m 644 build/ci/hen/iperf3.gnpdrm.pkg "$artifacts/iperf3-hen.pkg"
-install -D -m 644 build/ci/cfw/iperf3.fake.self "$artifacts/iperf3-dex.fake.self"
+install -D -m 644 build/ci/hen/iperf3.gnpdrm.pkg "$artifacts/iperf3.pkg"
 (
     cd "$artifacts"
-    sha256sum iperf3-cfw.pkg iperf3-hen.pkg iperf3-dex.fake.self > SHA256SUMS
+    sha256sum iperf3.pkg > SHA256SUMS
 )

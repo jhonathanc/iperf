@@ -22,9 +22,10 @@ com versões mais recentes do PSL1GHT no PS3HEN.
 ### Compilar no GitHub Actions
 
 Em **Actions → PS3 packages → Run workflow**, inicie a compilação.
-Ao final, baixe o artefato **iperf3-ps3** com os pacotes
-`iperf3-hen.pkg` e `iperf3-cfw.pkg`, o SELF para depuração no DEX
-e o arquivo de verificação `SHA256SUMS`. O workflow também roda
+Ao final, baixe o artefato **iperf3-ps3** com um único `iperf3.pkg`
+destinado a HEN e CFW e o arquivo de verificação `SHA256SUMS`.
+O pacote usa o mesmo formato e runtime do alvo `make -C ps3 hen`.
+O workflow também roda
 quando arquivos do porte ou do núcleo mudam em um pull request para
 `master` ou em um push nessa branch.
 

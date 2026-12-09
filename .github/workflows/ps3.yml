@@ -32,11 +32,13 @@ jobs:
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
-      - name: Build CFW and HEN packages
+      - name: Build the package for HEN and CFW
         run: bash ps3/build-ci.sh
-      - name: Upload packages and checksums
+      - name: Upload the package and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: iperf3-ps3
-          path: ps3/build/ci/artifacts/
+          path: |
+            ps3/build/ci/artifacts/iperf3.pkg
+            ps3/build/ci/artifacts/SHA256SUMS
           if-no-files-found: error
