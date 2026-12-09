@@ -1,5 +1,6 @@
 #include "platform.h"
 #include "log.h"
+#include "tx_budget.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -42,6 +43,35 @@ extern int closesocket(int fd);
 static netInitParam network_pool;
 static int network_pool_result;
 static bool network_pool_seen;
+
+/* PSL1GHT exports sys_net_if_ctl as netIfCtl without a public prototype. */
+extern s32 netIfCtl(s32 interface_id, s32 command, void *value, s32 length);
+enum { KERNEL_FREE = 0x280, KERNEL_MIN = 0x281, LIB_FREE = 0x282, LIB_MIN = 0x283 };
+static sys_lwmutex_t tcp_writer;
+static atomic_uint memory_waits, partial_grants;
+static atomic_uint lowest_sample = UINT_MAX;
+
+static int free_bytes(int command)
+{
+    unsigned bytes = 0;
+    if (netIfCtl(0, command, &bytes, sizeof(bytes)) < 0 || bytes > INT_MAX)
+        return -1;
+    return (int)bytes;
+}
+
+void ps3_log_network_memory(const char *event)
+{
+    if (!network_pool_seen || network_pool_result || !ps3_log_enabled(PS3_LOG_DEBUG))
+        return;
+    int saved = errno;
+    int kernel = free_bytes(KERNEL_FREE), minimum = free_bytes(KERNEL_MIN);
+    int lib = free_bytes(LIB_FREE), lib_minimum = free_bytes(LIB_MIN);
+    unsigned low = atomic_exchange(&lowest_sample, UINT_MAX);
+    ps3_log(PS3_LOG_DEBUG, "net memory %s kernel_free=%d kernel_min=%d lib_free=%d lib_min=%d sample_min=%d waits=%u partial=%u",
+            event, kernel, minimum, lib, lib_minimum, low == UINT_MAX ? -1 : (int)low,
+            atomic_exchange(&memory_waits, 0), atomic_exchange(&partial_grants, 0));
+    errno = saved;
+}
 
 /* The SDK libc's __getreent() returns _impure_ptr for every PPU thread.
  * Keep Newlib's errno and scratch state private to our worker threads. */
@@ -156,9 +186,19 @@ s32 __real_netInitializeNetworkEx(netInitParam *param);
 
 s32 __wrap_netInitializeNetworkEx(netInitParam *param)
 {
+    const sys_lwmutex_attr_t attr = {
+        .attr_protocol = SYS_LWMUTEX_PROTOCOL_FIFO,
+        .attr_recursive = SYS_LWMUTEX_ATTR_NOT_RECURSIVE,
+        .name = "tcp_tx",
+    };
     network_pool = *param;
     network_pool_seen = true;
+    network_pool_result = sysLwMutexCreate(&tcp_writer, &attr);
+    if (network_pool_result)
+        return network_pool_result;
     network_pool_result = __real_netInitializeNetworkEx(param);
+    if (network_pool_result)
+        sysLwMutexDestroy(&tcp_writer);
     return network_pool_result;
 }
 
@@ -170,6 +210,7 @@ void ps3_log_network_pool(void)
     ps3_log(PS3_LOG_INFO, "netInitializeNetworkEx rc=0x%08x pool_bytes=%u address=0x%08x alignment=%u flags=0x%x",
             (unsigned)network_pool_result, network_pool.memory_size, network_pool.memory, alignment,
             (unsigned)network_pool.flags);
+    ps3_log_network_memory("init");
 }
 
 s32 __real_netFinalizeNetwork(void);
@@ -177,6 +218,8 @@ s32 __real_netFinalizeNetwork(void);
 s32 __wrap_netFinalizeNetwork(void)
 {
     s32 result = __real_netFinalizeNetwork();
+    if (network_pool_seen && !network_pool_result)
+        sysLwMutexDestroy(&tcp_writer);
     ps3_log(PS3_LOG_INFO, "netFinalizeNetwork rc=0x%08x", (unsigned)result);
     return result;
 }
@@ -301,6 +344,8 @@ int ps3_close(int fd)
 
     /* Clear the metadata before the SDK can hand this descriptor out again. */
     const char *role = role_name(fd);
+    if (ps3_is_stream_socket(fd))
+        ps3_log_network_memory("close");
     if (tracks_socket(fd)) {
         atomic_store(&socket_stop_time[SOCKET_FD(fd)], 0);
         atomic_store(&socket_roles[SOCKET_FD(fd)], PS3_SOCKET_UNKNOWN);
@@ -364,6 +409,7 @@ void ps3_log_socket_buffers(int fd)
     ps3_getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &recv_size, &size);
     ps3_log(PS3_LOG_DEBUG, "effective buffers role=%s fd=%d raw=%d send=%d recv=%d",
             role_name(fd), fd, SOCKET_FD(fd), send_size, recv_size);
+    ps3_log_network_memory("socket");
     errno = saved;
 }
 
@@ -403,6 +449,8 @@ static int poll_sockets(struct pollfd *fds, nfds_t count, int timeout, const ato
         if (ready < 0) {
             int saved = errno;
             int native = native_error(ready, saved);
+            if (saved == ENOBUFS && !buffer_retries)
+                ps3_log_network_memory("poll-ENOBUFS");
             if (saved == ENOBUFS && buffer_retries < 3 &&
                 deadline - sysGetSystemTime() > 10000) {
                 ++buffer_retries;
@@ -518,17 +566,88 @@ static int wait_socket(int fd, short events, int64_t deadline, const atomic_bool
     return -1;
 }
 
-static ssize_t socket_io(int fd, void *buffer, const void *send_buffer, size_t size, int flags)
+/* The next sender samples only after the preceding nonblocking send has
+ * charged its queue. FIFO also gives small or slow flows a turn. Never
+ * hold this lock across socket poll, shutdown, control traffic or joins. */
+static bool tcp_write(int fd, const void *buffer, size_t size, const atomic_bool *stop,
+                      int64_t deadline, _Atomic unsigned char *phase, ssize_t *result)
+{
+    int64_t remaining = deadline - sysGetSystemTime();
+    if (remaining <= 0) {
+        errno = ETIMEDOUT;
+        return false;
+    }
+    int rc = sysLwMutexLock(&tcp_writer, remaining);
+    if (rc) {
+        ps3_log(PS3_LOG_INFO, "TCP writer lock fd=%d rc=0x%08x", fd, (unsigned)rc);
+        errno = sysGetSystemTime() >= deadline ? ETIMEDOUT : EIO;
+        return false;
+    }
+    int error = ECANCELED;
+    while (!io_stop_requested(stop)) {
+        if (sysGetSystemTime() >= deadline) {
+            error = ETIMEDOUT;
+            break;
+        }
+        int available = free_bytes(KERNEL_FREE);
+        if (available < 0) {
+            int native = net_errno;
+            sysLwMutexUnlock(&tcp_writer);
+            ps3_log(PS3_LOG_INFO, "kernel network memory unavailable fd=%d gameos=%d", fd, native);
+            errno = EIO;
+            return false;
+        }
+        unsigned low = atomic_load(&lowest_sample);
+        while ((unsigned)available < low &&
+               !atomic_compare_exchange_weak(&lowest_sample, &low, (unsigned)available)) {}
+        size_t length = ps3_tcp_write_size((unsigned)available, size);
+        if (!length) {
+            atomic_fetch_add(&memory_waits, 1);
+            usleep(250);
+            continue;
+        }
+        if (length < size)
+            atomic_fetch_add(&partial_grants, 1);
+        if (phase)
+            atomic_store_explicit(phase, IO_SEND, memory_order_relaxed);
+        *result = send(fd, buffer, length, MSG_DONTWAIT);
+        error = errno;
+        sysLwMutexUnlock(&tcp_writer);
+        errno = error;
+        return true;
+    }
+    sysLwMutexUnlock(&tcp_writer);
+    errno = error;
+    return false;
+}
+
+static ssize_t socket_io(int fd, void *buffer, const void *send_buffer, size_t size, int flags,
+                         bool tcp_data)
 {
     const char *operation = send_buffer ? "send" : "recv";
     const atomic_bool *stop = socket_stop_flag(fd);
     _Atomic unsigned char *phase = trace_socket_io(fd);
     int64_t deadline = 0;
     while (!io_stop_requested(stop)) {
-        if (phase)
-            atomic_store_explicit(phase, send_buffer ? IO_SEND : IO_RECV, memory_order_relaxed);
-        ssize_t result = send_buffer ? send(fd, send_buffer, size, MSG_DONTWAIT) :
-                                       recv(fd, buffer, size, flags | MSG_DONTWAIT);
+        ssize_t result;
+        if (tcp_data && size) {
+            if (!deadline)
+                deadline = sysGetSystemTime() + SOCKET_TIMEOUT_MS * 1000LL;
+            /* Only syscall errors have a GameOS socket errno and qualify
+             * for the normal retry path below. */
+            if (!tcp_write(fd, send_buffer, size, stop, deadline, phase, &result)) {
+                int saved = errno;
+                if (saved != ECANCELED)
+                    socket_event("TCP send admission", fd, -1, saved, -1);
+                errno = saved;
+                return -1;
+            }
+        } else {
+            if (phase)
+                atomic_store_explicit(phase, send_buffer ? IO_SEND : IO_RECV, memory_order_relaxed);
+            result = send_buffer ? send(fd, send_buffer, size, MSG_DONTWAIT) :
+                                   recv(fd, buffer, size, flags | MSG_DONTWAIT);
+        }
         if (phase)
             atomic_store_explicit(phase, IO_IDLE, memory_order_relaxed);
         if (result >= 0)
@@ -544,6 +663,7 @@ static ssize_t socket_io(int fd, void *buffer, const void *send_buffer, size_t s
         if (error == ENOBUFS) {
             ps3_log(PS3_LOG_TRACE, "%s backpressure fd=%d errno=%d gameos=%d",
                     operation, fd, error, native_error(-1, error));
+            ps3_log_network_memory("ENOBUFS");
             usleep(1000);
         }
         if (wait_socket(fd, send_buffer ? POLLOUT : POLLIN, deadline, stop) < 0) {
@@ -560,12 +680,12 @@ static ssize_t socket_io(int fd, void *buffer, const void *send_buffer, size_t s
 
 ssize_t ps3_recv(int fd, void *buffer, size_t size, int flags)
 {
-    return socket_io(fd, buffer, NULL, size, flags);
+    return socket_io(fd, buffer, NULL, size, flags, false);
 }
 
-ssize_t ps3_send(int fd, const void *buffer, size_t size)
+ssize_t ps3_send(int fd, const void *buffer, size_t size, bool tcp)
 {
-    return socket_io(fd, NULL, buffer, size, 0);
+    return socket_io(fd, NULL, buffer, size, 0, tcp && ps3_is_stream_socket(fd));
 }
 
 bool ps3_parse_ipv4(const char *text, struct in_addr *address)

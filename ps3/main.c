@@ -549,6 +549,8 @@ int main(void)
         if (now >= next_ip_check) {
             next_ip_check = now + 1000000;
             ps3_log_stuck_socket_io();
+            if (net_ready && worker_started && ps3_log_enabled(PS3_LOG_TRACE))
+                ps3_log_network_memory("tick");
             ip_changed = refresh_local_ip(netctl_ready);
             if (ip_changed)
                 log_environment();

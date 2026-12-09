@@ -64,12 +64,13 @@ void ps3_socket_role(int fd, enum ps3_socket_role role);
 bool ps3_is_stream_socket(int fd);
 void ps3_log_socket_buffers(int fd);
 void ps3_log_network_pool(void);
+void ps3_log_network_memory(const char *event);
 int ps3_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *errorfds,
                struct timeval *timeout);
 int ps3_poll(struct pollfd *fds, nfds_t count, int timeout);
 int ps3_connect_error(int socket, int *error);
 ssize_t ps3_recv(int socket, void *buffer, size_t size, int flags);
-ssize_t ps3_send(int socket, const void *buffer, size_t size);
+ssize_t ps3_send(int socket, const void *buffer, size_t size, bool tcp);
 
 int ps3_getaddrinfo(const char *node, const char *service,
                    const struct addrinfo *hints, struct addrinfo **result);

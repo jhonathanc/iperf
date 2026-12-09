@@ -42,6 +42,12 @@ No modo cliente, informe o IPv4 do outro equipamento e escolha o protocolo,
 a duração e o sentido. No modo servidor, o outro equipamento escolhe os
 parâmetros. O PS3 volta a aguardar conexões depois de cada sessão.
 
+O envio TCP consulta a memória livre da pilha de rede do GameOS. Quando
+vários fluxos competem pelo espaço, o aplicativo alterna os envios e
+divide as escritas conforme a memória disponível. O valor de `-w` é
+preservado e o porte não impõe um teto em Mbit/s. O relatório descreve
+[a causa e os testes no DEX](NETWORK_DIAGNOSTICS.md#memória-de-rede-e-correção-do-envio-tcp).
+
 Para testar o PS3 como servidor, pressione **Quadrado** e execute no computador
 da mesma rede, substituindo o endereço pelo IP mostrado no PS3:
 
@@ -77,6 +83,7 @@ Com o PS3 em modo servidor, execute estes comandos no PowerShell.
 $iperf = Join-Path $env:USERPROFILE 'Downloads\iperf-3.22.1-win64\iperf3.exe'
 .\ps3\benchmark-windows.ps1 -IperfPath $iperf -Profile Baseline -Build HEN-info
 .\ps3\benchmark-windows.ps1 -IperfPath $iperf -Profile Recovery -Build HEN-debug
+.\ps3\benchmark-windows.ps1 -IperfPath $iperf -Profile ParallelRecovery -Seconds 120 -Build HEN-debug
 ```
 
 O padrão é `192.168.15.75:5201`. Use `-PS3` e `-Port` para outro
@@ -87,6 +94,12 @@ dez repetições por sentido a 256 KiB e sessões de 120 e 300 segundos.
 64 KiB. Uma falha no teste leve sinaliza que é necessário verificar o
 servidor manualmente. Cada execução salva CSV, JSON, stdout e stderr em
 `ps3/build/benchmarks/`.
+
+Para verificar a correção, use **ParallelRecovery** com o pacote atualizado.
+Ele executa três sessões reversas de 3 s e uma de `-Seconds` com quatro
+fluxos e `-w 256K`. Após cada sessão verifica uma nova conexão a 64 KiB.
+O perfil sinaliza falha se algum fluxo não receber dados. Em **DEBUG**,
+procure `net memory` no log. Em **TRACE**, há também amostras periódicas.
 
 Para comparar impacto do logger, rode o mesmo perfil primeiro com **OFF** e
 depois com **INFO**, usando identificadores de build diferentes. Passe o

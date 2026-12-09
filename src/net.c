@@ -706,7 +706,7 @@ Nwrite(int fd, const char *buf, size_t count, int prot)
 
     while (nleft > 0) {
 #ifdef IPERF_PS3
-	r = ps3_send(fd, buf, nleft);
+	r = ps3_send(fd, buf, nleft, prot == Ptcp);
         if (prot == Ptcp && r <= 0 && nleft != count && ps3_is_stream_socket(fd))
             return count - nleft;
 #else
