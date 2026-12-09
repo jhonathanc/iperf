@@ -1,4 +1,5 @@
 #include "screen.h"
+#include "ui_font.h"
 
 #include <lv2/systime.h>
 #include <malloc.h>
@@ -113,94 +114,59 @@ void screen_close(void)
     free(io_buffer);
 }
 
-void screen_rect(int x, int y, int w, int h, uint32_t color)
+/* Each glyph pixel is represented by one of four coverage levels. */
+static uint32_t blend(uint32_t front, uint32_t back, unsigned coverage)
+{
+    uint32_t color = 0;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        unsigned a = (front >> shift) & 255;
+        unsigned b = (back >> shift) & 255;
+        color |= ((a * coverage + b * (3 - coverage) + 1) / 3) << shift;
+    }
+    return color;
+}
+
+static void fill_rect(int x, int y, int w, int h, uint32_t color, unsigned coverage)
 {
     int x0 = viewport_x + x * viewport_w / SCREEN_WIDTH;
     int y0 = viewport_y + y * viewport_h / SCREEN_HEIGHT;
     int x1 = viewport_x + (x + w) * viewport_w / SCREEN_WIDTH;
     int y1 = viewport_y + (y + h) * viewport_h / SCREEN_HEIGHT;
-    if (x1 > width) x1 = width;
-    if (y1 > height) y1 = height;
+    if (x0 < viewport_x) x0 = viewport_x;
+    if (y0 < viewport_y) y0 = viewport_y;
+    if (x1 > viewport_x + viewport_w) x1 = viewport_x + viewport_w;
+    if (y1 > viewport_y + viewport_h) y1 = viewport_y + viewport_h;
+    if (x0 >= x1 || y0 >= y1)
+        return;
     for (int row = y0; row < y1; row++) {
         uint32_t *pixel = canvas + row * width + x0;
-        for (int col = x0; col < x1; col++)
-            *pixel++ = color;
+        for (int col = x0; col < x1; col++, pixel++)
+            *pixel = coverage == 3 ? color : blend(color, *pixel, coverage);
     }
 }
 
-/* Five-column bitmap characters. Lowercase output is displayed in uppercase. */
-static const uint8_t glyphs[96][7] = {
-    ['!' - 32] = {4,4,4,4,4,0,4},
-    ['%' - 32] = {25,25,2,4,8,19,19},
-    ['(' - 32] = {2,4,8,8,8,4,2},
-    [')' - 32] = {8,4,2,2,2,4,8},
-    ['+' - 32] = {0,4,4,31,4,4,0},
-    [',' - 32] = {0,0,0,0,0,4,8},
-    ['-' - 32] = {0,0,0,31,0,0,0},
-    ['.' - 32] = {0,0,0,0,0,0,4},
-    ['/' - 32] = {1,2,2,4,8,8,16},
-    ['0' - 32] = {14,17,19,21,25,17,14},
-    ['1' - 32] = {4,12,4,4,4,4,14},
-    ['2' - 32] = {14,17,1,2,4,8,31},
-    ['3' - 32] = {30,1,1,14,1,1,30},
-    ['4' - 32] = {2,6,10,18,31,2,2},
-    ['5' - 32] = {31,16,16,30,1,1,30},
-    ['6' - 32] = {14,16,16,30,17,17,14},
-    ['7' - 32] = {31,1,2,4,8,8,8},
-    ['8' - 32] = {14,17,17,14,17,17,14},
-    ['9' - 32] = {14,17,17,15,1,1,14},
-    [':' - 32] = {0,4,0,0,4,0,0},
-    ['<' - 32] = {1,2,4,8,4,2,1},
-    ['=' - 32] = {0,0,31,0,31,0,0},
-    ['>' - 32] = {16,8,4,2,4,8,16},
-    ['?' - 32] = {14,17,1,2,4,0,4},
-    ['A' - 32] = {14,17,17,31,17,17,17},
-    ['B' - 32] = {30,17,17,30,17,17,30},
-    ['C' - 32] = {14,17,16,16,16,17,14},
-    ['D' - 32] = {30,17,17,17,17,17,30},
-    ['E' - 32] = {31,16,16,30,16,16,31},
-    ['F' - 32] = {31,16,16,30,16,16,16},
-    ['G' - 32] = {14,17,16,23,17,17,15},
-    ['H' - 32] = {17,17,17,31,17,17,17},
-    ['I' - 32] = {14,4,4,4,4,4,14},
-    ['J' - 32] = {7,2,2,2,2,18,12},
-    ['K' - 32] = {17,18,20,24,20,18,17},
-    ['L' - 32] = {16,16,16,16,16,16,31},
-    ['M' - 32] = {17,27,21,21,17,17,17},
-    ['N' - 32] = {17,25,21,19,17,17,17},
-    ['O' - 32] = {14,17,17,17,17,17,14},
-    ['P' - 32] = {30,17,17,30,16,16,16},
-    ['Q' - 32] = {14,17,17,17,21,18,13},
-    ['R' - 32] = {30,17,17,30,20,18,17},
-    ['S' - 32] = {15,16,16,14,1,1,30},
-    ['T' - 32] = {31,4,4,4,4,4,4},
-    ['U' - 32] = {17,17,17,17,17,17,14},
-    ['V' - 32] = {17,17,17,17,17,10,4},
-    ['W' - 32] = {17,17,17,21,21,21,10},
-    ['X' - 32] = {17,17,10,4,10,17,17},
-    ['Y' - 32] = {17,17,10,4,4,4,4},
-    ['Z' - 32] = {31,1,2,4,8,16,31},
-    ['[' - 32] = {14,8,8,8,8,8,14},
-    [']' - 32] = {14,2,2,2,2,2,14},
-    ['_' - 32] = {0,0,0,0,0,0,31},
-    ['#' - 32] = {10,10,31,10,31,10,10},
+void screen_rect(int x, int y, int w, int h, uint32_t color)
+{
+    fill_rect(x, y, w, h, color, 3);
+}
+
+struct text_position {
+    int x, y;
+    uint32_t color;
 };
 
-void screen_text(int x, int y, int scale, uint32_t color, const char *text)
+static void draw_text_run(void *opaque, int x, int y, int span, unsigned coverage)
 {
-    for (; *text && x + 5 * scale <= SCREEN_WIDTH - 28; text++, x += 6 * scale) {
-        unsigned char c = *text;
-        if (c >= 'a' && c <= 'z')
-            c -= 'a' - 'A';
-        if (c < ' ' || c > '~')
-            c = '?';
+    const struct text_position *position = opaque;
+    fill_rect(position->x + x, position->y + y, span, 1, position->color, coverage);
+}
 
-        const uint8_t *glyph = glyphs[c - ' '];
-        for (int row = 0; row < 7; row++)
-            for (int col = 0; col < 5; col++)
-                if (glyph[row] & (16 >> col))
-                    screen_rect(x + col * scale, y + row * scale, scale, scale, color);
-    }
+void screen_text(int x, int y, int width, int size, uint32_t color, unsigned face,
+                 const char *text)
+{
+    struct text_position position = {x, y, color};
+    ui_paint_text(text, ui_fit_size(text, size, width, face), face, width,
+                  draw_text_run, &position);
 }
 
 /* Original 12 x 12 silhouettes. Each row stores two coverage bits per pixel,

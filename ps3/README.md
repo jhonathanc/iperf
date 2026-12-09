@@ -21,6 +21,15 @@ com versões mais recentes do PSL1GHT no PS3HEN.
 
 ## Controles
 
+A interface lê o idioma do sistema ao abrir. Há traduções para as
+20 opções do PS3, incluindo as duas variantes de português, inglês e
+chinês. Se o idioma não puder ser lido, a aplicação usa inglês dos EUA.
+Os títulos, a navegação, as mensagens da aplicação e os campos comuns
+dos resultados aparecem no idioma selecionado. O log persistente
+conserva os detalhes técnicos gerados pelo iPerf3.
+
+O ícone no XMB usa o logotipo do iPerf3 deste repositório.
+
 | Botão | Ação |
 | --- | --- |
 | **X** | Inicia ou para o cliente |
@@ -108,6 +117,21 @@ CSV inicial em `-CompareWithCsv` para preencher a variação da taxa recebida.
 pelo operador. `-PoolKiB` identifica o tamanho nos resultados e serve como
 metadado. As builds do projeto usam os 128 KiB do SDK. Veja a
 [auditoria técnica](NETWORK_DIAGNOSTICS.md).
+
+## Atualizar as traduções
+
+Edite `ps3/translations.ini`. O build verifica a cobertura dos glifos antes
+de compilar o catálogo. Para acrescentar caracteres ao conjunto incluído,
+regenere o mapa de glifos com Python 3 e Pillow. Use Noto Sans CJK Regular
+no formato TTC e DejaVu Sans para o alfabeto latino e o cirílico.
+
+```sh
+python3 ps3/tools/generate-ui.py --font /caminho/NotoSansCJK-Regular.ttc \
+  --latin /caminho/DejaVuSans.ttf
+```
+
+No Linux, `sh ps3/tests/run-ui-test.sh` verifica o catálogo, os limites
+dos rótulos, a leitura de UTF-8 e a formatação dos resultados.
 
 ## Recursos do porte
 

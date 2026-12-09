@@ -14,13 +14,15 @@
 #include "iperf_api.h"
 #include "screen.h"
 #include "build_info.h"
+#include "ui_font.h"
+#include "ui_locale.h"
 
-enum { LOG_ROWS = 7, LOG_COLUMNS = 92, CONTROLLERS = 7 };
+enum { LOG_ROWS = 7, LOG_LINE_BYTES = 384, CONTROLLERS = 7 };
 enum field { DESTINATION, PORT_NUMBER, PROTOCOL, DURATION_SETTING, DIRECTION, LOG_SETTING, FIELD_COUNT };
 enum status { READY, CLIENT, SERVER, STOPPING, COMPLETE, STOPPED, FAILED };
 
 static const unsigned durations[] = {5, 10, 15, 30, 60};
-static const char *const log_levels[] = { "OFF", "INFO", "DEBUG", "TRACE" };
+static const char *const log_levels[] = { NULL, "INFO", "DEBUG", "TRACE" };
 static const uint32_t background = 0x0c1421;
 static const uint32_t panel = 0x172436;
 static const uint32_t ink = 0xe4edf9;
@@ -64,15 +66,15 @@ static void log_environment(void)
 }
 
 static sys_lwmutex_t log_mutex;
-static char log_rows[LOG_ROWS][LOG_COLUMNS + 1];
-static char current_line[LOG_COLUMNS + 1];
+static char log_rows[LOG_ROWS][LOG_LINE_BYTES];
+static char current_line[LOG_LINE_BYTES];
 static int line_length, lines_written;
 static unsigned log_revision;
 
 static void commit_line(void)
 {
     if (line_length && strspn(current_line, " -") != (size_t)line_length) {
-        memcpy(log_rows[lines_written % LOG_ROWS], current_line, line_length + 1);
+        ui_format_report(current_line, log_rows[lines_written % LOG_ROWS], LOG_LINE_BYTES);
         lines_written++;
         log_revision++;
     }
@@ -83,17 +85,19 @@ static void commit_line(void)
 static int log_write(void *cookie, const char *text, int size)
 {
     (void)cookie;
+    int saved_errno = errno;
     ps3_log_output(text, size);
     sysLwMutexLock(&log_mutex, 0);
     for (int pos = 0; pos < size; pos++) {
         if (text[pos] == '\n') {
             commit_line();
-        } else if (text[pos] >= ' ' && line_length < LOG_COLUMNS) {
+        } else if ((unsigned char)text[pos] >= ' ' && line_length < LOG_LINE_BYTES - 1) {
             current_line[line_length++] = text[pos];
             current_line[line_length] = '\0';
         }
     }
     sysLwMutexUnlock(&log_mutex);
+    errno = saved_errno;
     return size;
 }
 
@@ -127,14 +131,14 @@ static void *run_iperf(void *arg)
     struct iperf_test *test = NULL;
     int result = -1;
     if (!output) {
-        log_message("Falha ao preparar a saida do teste.");
+        log_message(ui_text(UI_OUTPUT_ERROR));
         goto finish;
     }
     setvbuf(output, NULL, _IONBF, 0);
 
     test = iperf_new_test();
     if (!test || iperf_defaults(test) != 0) {
-        log_message("Falha ao preparar o teste.");
+        log_message(ui_text(UI_SETUP_ERROR));
         goto finish;
     }
     test->outfile = output;
@@ -243,12 +247,12 @@ static void start_or_stop(char role)
         (!ps3_parse_ipv4(settings.address, &address) ||
          address.s_addr == htonl(INADDR_ANY) || address.s_addr == htonl(INADDR_BROADCAST))) {
         atomic_store(&status, FAILED);
-        log_message("Ajuste o endereco IPv4 do destino.");
+        log_message(ui_text(UI_IPV4_ERROR));
         return;
     }
     if (settings.port == 0 || settings.port > 65535) {
         atomic_store(&status, FAILED);
-        log_message("Escolha uma porta de 1 a 65535.");
+        log_message(ui_text(UI_PORT_ERROR));
         return;
     }
 
@@ -258,7 +262,7 @@ static void start_or_stop(char role)
     atomic_store(&status, role == 'c' ? CLIENT : SERVER);
     if (ps3_thread_create(&worker, run_iperf, NULL, "iperf session") != 0) {
         atomic_store(&status, FAILED);
-        log_message("Falha ao iniciar a tarefa de rede.");
+        log_message(ui_text(UI_THREAD_ERROR));
         return;
     }
     worker_started = true;
@@ -378,17 +382,28 @@ static void system_event(uint64_t event, uint64_t param, void *arg)
     }
 }
 
+static void draw_text(int x, int y, int width, int size, uint32_t color, const char *text)
+{
+    screen_text(x, y, width, size, color, ui_font_face(), text);
+}
+
 static void draw_field(enum field index, int x, int y, int width,
                        const char *label, const char *value)
 {
     bool focused = index == field && !worker_started;
     screen_rect(x, y, width, 35, focused ? selected : panel);
-    screen_text(x + 8, y + 6, 1, focused ? accent : muted, label);
-    screen_text(x + 8, y + 17, 2, ink, value);
+    draw_text(x + 8, y + 4, width - 16, 10, focused ? accent : muted, label);
+    draw_text(x + 8, y + 16, width - 16, 15, ink, value);
     if (focused) {
         screen_rect(x, y, 2, 35, accent);
-        if (index == DESTINATION || index == PORT_NUMBER)
-            screen_rect(x + 8 + digit_index() * 12, y + 32, 10, 1, accent);
+        if (index == DESTINATION || index == PORT_NUMBER) {
+            char prefix[sizeof(settings.address)];
+            size_t count = digit_index();
+            memcpy(prefix, value, count);
+            prefix[count] = '\0';
+            int offset = ui_text_width(prefix, 15, ui_font_face());
+            screen_rect(x + 8 + offset, y + 32, ui_text_width("0", 15, ui_font_face()), 1, accent);
+        }
     }
 }
 
@@ -411,9 +426,9 @@ static void draw_action(int x, enum screen_pad_symbol symbol, uint32_t tint,
         screen_rect(x + 8 + inset, y + 7 + row, 18 - 2 * inset, 1, cap);
     }
     screen_pad_icon(x + 11, y + 10, symbol, available ? tint : inactive, cap);
-    screen_text(x + 34, y + (detail ? 5 : 9), 2, available ? ink : inactive, label);
+    draw_text(x + 34, y + (detail ? 4 : 9), 98, 15, available ? ink : inactive, label);
     if (detail)
-        screen_text(x + 34, y + 23, 1, active ? accent : available ? muted : inactive, detail);
+        draw_text(x + 34, y + 20, 98, 10, active ? accent : available ? muted : inactive, detail);
 }
 
 static void draw_edit_hint(int x, enum screen_pad_symbol first, enum screen_pad_symbol second,
@@ -423,7 +438,7 @@ static void draw_edit_hint(int x, enum screen_pad_symbol first, enum screen_pad_
     draw_rounded_box(x + 19, 326, 16, 14, button_fill);
     screen_pad_icon(x + 2, 327, first, ink, button_fill);
     screen_pad_icon(x + 21, 327, second, ink, button_fill);
-    screen_text(x + 43, 330, 1, muted, text);
+    draw_text(x + 43, 327, 90, 10, muted, text);
 }
 
 static void draw_controls(enum status state)
@@ -432,81 +447,86 @@ static void draw_controls(enum status state)
     bool server_active = worker_started && settings.role == 's';
     bool can_act = pad_connected && state != STOPPING;
 
-    draw_action(28, SCREEN_PAD_CROSS, face_blue, "CLIENTE",
-                client_active ? "PARAR" : "INICIAR", can_act && !server_active, client_active);
-    draw_action(176, SCREEN_PAD_SQUARE, face_pink, "SERVIDOR",
-                server_active ? "PARAR" : "INICIAR", can_act && !client_active, server_active);
-    draw_action(324, SCREEN_PAD_CIRCLE, face_red, "PARAR", NULL,
+    draw_action(28, SCREEN_PAD_CROSS, face_blue, ui_text(UI_CLIENT),
+                ui_text(client_active ? UI_STOP : UI_START), can_act && !server_active, client_active);
+    draw_action(176, SCREEN_PAD_SQUARE, face_pink, ui_text(UI_SERVER),
+                ui_text(server_active ? UI_STOP : UI_START), can_act && !client_active, server_active);
+    draw_action(324, SCREEN_PAD_CIRCLE, face_red, ui_text(UI_STOP), NULL,
                 can_act && worker_started, false);
-    draw_action(472, SCREEN_PAD_TRIANGLE, face_green, "SAIR", NULL, pad_connected, false);
+    draw_action(472, SCREEN_PAD_TRIANGLE, face_green, ui_text(UI_EXIT), NULL, pad_connected, false);
 
     if (!pad_connected) {
-        screen_text(28, 330, 1, muted, "CONECTE UM CONTROLE");
+        draw_text(28, 327, 584, 12, muted, ui_text(UI_CONNECT_PAD));
     } else if (!worker_started) {
         draw_rounded_box(28, 326, 22, 14, button_fill);
         draw_rounded_box(53, 326, 22, 14, button_fill);
-        screen_text(33, 330, 1, ink, "L1");
-        screen_text(58, 330, 1, ink, "R1");
-        screen_text(83, 330, 1, muted, "CAMPO");
+        draw_text(33, 327, 16, 10, ink, "L1");
+        draw_text(58, 327, 16, 10, ink, "R1");
+        draw_text(83, 327, 77, 10, muted, ui_text(UI_FIELD));
         if (field == DESTINATION || field == PORT_NUMBER)
-            draw_edit_hint(136, SCREEN_PAD_LEFT, SCREEN_PAD_RIGHT, "DIGITO");
-        draw_edit_hint(242, SCREEN_PAD_UP, SCREEN_PAD_DOWN, "ALTERAR");
+            draw_edit_hint(164, SCREEN_PAD_LEFT, SCREEN_PAD_RIGHT, ui_text(UI_DIGIT));
+        draw_edit_hint(302, SCREEN_PAD_UP, SCREEN_PAD_DOWN, ui_text(UI_EDIT));
     }
 }
 
 static unsigned draw(enum status state)
 {
-    static const char *const statuses[] = {
-        "Pronto", "Cliente ativo", "Servidor ativo", "Parando...",
-        "Teste concluido", "Teste interrompido", "Falha no teste"
+    static const enum ui_message statuses[] = {
+        [READY] = UI_READY, [CLIENT] = UI_CLIENT_ACTIVE, [SERVER] = UI_SERVER_ACTIVE,
+        [STOPPING] = UI_STOPPING, [COMPLETE] = UI_COMPLETE, [STOPPED] = UI_STOPPED, [FAILED] = UI_FAILED,
     };
-    char text[64];
+    char text[160];
     screen_rect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, background);
-    screen_text(28, 22, 4, ink, "iperf3");
-    screen_text(28, 54, 1, muted, "MEDIDOR DE REDE");
-    snprintf(text, sizeof(text), "IP LOCAL  %s", local_ip[0] ? local_ip : "INDISPONIVEL");
-    screen_text(394, 26, 1, muted, text);
-    screen_text(394, 43, 2, state == FAILED ? error_color : accent, statuses[state]);
+    draw_text(28, 19, 320, 28, ink, "iperf3");
+    draw_text(28, 52, 320, 12, muted, ui_text(UI_SUBTITLE));
+    snprintf(text, sizeof(text), "%s  ·  %s", ui_text(UI_LOCAL_IP), local_ip[0] ? local_ip : ui_text(UI_UNAVAILABLE));
+    draw_text(360, 25, 252, 12, muted, text);
+    draw_text(360, 43, 252, 15, state == FAILED ? error_color : accent, ui_text(statuses[state]));
     screen_rect(28, 72, 584, 1, selected);
 
-    draw_field(DESTINATION, 28, 82, 252, "DESTINO IPV4", settings.address);
+    draw_field(DESTINATION, 28, 82, 252, ui_text(UI_DESTINATION), settings.address);
     snprintf(text, sizeof(text), "%05u", settings.port);
-    draw_field(PORT_NUMBER, 288, 82, 109, "PORTA", text);
-    draw_field(PROTOCOL, 405, 82, 207, "PROTOCOLO DO CLIENTE", settings.udp ? "UDP 1 Mbit/s" : "TCP");
+    draw_field(PORT_NUMBER, 288, 82, 109, ui_text(UI_PORT), text);
+    draw_field(PROTOCOL, 405, 82, 207, ui_text(UI_PROTOCOL), settings.udp ? "UDP 1 Mbit/s" : "TCP");
     snprintf(text, sizeof(text), "%u s", durations[settings.duration]);
-    draw_field(DURATION_SETTING, 28, 123, 146, "DURACAO DO CLIENTE", text);
-    draw_field(DIRECTION, 182, 123, 296, "SENTIDO DO CLIENTE", settings.reverse ? "RECEBER DO SERVIDOR" : "ENVIAR AO SERVIDOR");
-    draw_field(LOG_SETTING, 486, 123, 126, "LOG EM DISCO",
-               log_level != PS3_LOG_OFF && ps3_log_disk_error() ? "FALHA" : log_levels[log_level]);
+    draw_field(DURATION_SETTING, 28, 123, 146, ui_text(UI_DURATION), text);
+    draw_field(DIRECTION, 182, 123, 296, ui_text(UI_DIRECTION),
+               ui_text(settings.reverse ? UI_RECEIVE : UI_SEND));
+    const char *level = log_level == PS3_LOG_OFF ? ui_text(UI_OFF) :
+                        ps3_log_disk_error() ? ui_text(UI_DISK_ERROR) : log_levels[log_level];
+    draw_field(LOG_SETTING, 486, 123, 126, ui_text(UI_DISK_LOG), level);
 
     screen_rect(28, 173, 584, 106, panel);
-    screen_text(38, 182, 1, accent, "REGISTRO DO TESTE");
+    draw_text(38, 180, 564, 12, accent, ui_text(UI_LOG_TITLE));
     sysLwMutexLock(&log_mutex, 0);
     int first = lines_written > LOG_ROWS ? lines_written - LOG_ROWS : 0;
     for (int i = first; i < lines_written; i++)
-        screen_text(38, 199 + (i - first) * 10, 1, ink, log_rows[i % LOG_ROWS]);
+        draw_text(38, 197 + (i - first) * 11, 564, 10, ink, log_rows[i % LOG_ROWS]);
     if (!lines_written)
-        screen_text(38, 200, 1, muted, "NENHUM TESTE INICIADO");
+        draw_text(38, 198, 564, 10, muted, ui_text(UI_NO_TEST));
     unsigned revision = log_revision;
     sysLwMutexUnlock(&log_mutex);
 
     draw_controls(state);
     if (!screen_present())
-        fputs("iperf3: o RSX nao confirmou o quadro\n", stderr);
+        fprintf(stderr, "iperf3: %s\n", ui_text(UI_DISPLAY_ERROR));
     return revision;
 }
 
 int main(void)
 {
+    int32_t system_language;
+    if (sysUtilGetSystemParamInt(SYSUTIL_SYSTEMPARAM_ID_LANG, &system_language) == 0)
+        ui_set_language(system_language);
     if (ps3_log_init() == 0)
         ps3_log_set_level(log_level);
     if (!screen_init()) {
-        fputs("iperf3: falha ao inicializar a saida de video\n", stderr);
+        fprintf(stderr, "iperf3: %s\n", ui_text(UI_VIDEO_ERROR));
         ps3_log_close();
         return 1;
     }
     if (ps3_mutex_init(&log_mutex) != 0) {
-        fputs("iperf3: falha ao inicializar o registro\n", stderr);
+        fprintf(stderr, "iperf3: %s\n", ui_text(UI_LOG_ERROR));
         screen_close();
         ps3_log_close();
         return 1;
@@ -523,7 +543,7 @@ int main(void)
     ps3_log_flush();
     if (!net_ready) {
         atomic_store(&status, FAILED);
-        log_message("Falha ao inicializar a rede do PS3.");
+        log_message(ui_text(UI_NETWORK_ERROR));
     }
 
     int64_t next_ip_check = 0;

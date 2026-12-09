@@ -20,7 +20,7 @@ enum screen_pad_symbol {
 bool screen_init(void);
 void screen_close(void);
 void screen_rect(int x, int y, int w, int h, uint32_t color);
-void screen_text(int x, int y, int scale, uint32_t color, const char *text);
+void screen_text(int x, int y, int width, int size, uint32_t color, unsigned face, const char *text);
 void screen_pad_icon(int x, int y, enum screen_pad_symbol symbol,
                      uint32_t foreground, uint32_t background);
 bool screen_present(void);

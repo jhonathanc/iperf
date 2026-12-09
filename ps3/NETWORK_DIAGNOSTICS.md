@@ -265,7 +265,7 @@ as transições e o horário no PS3 para localizar uma repetição.
 
 O logger grava em lote, com um buffer de até 32 KiB, descarregado na
 interface aproximadamente a cada segundo, no fim da sessão e na saída.
-As linhas da GUI são recebidas antes do corte de 92 caracteres. Os
+As linhas da GUI são recebidas antes da tradução e do corte visual. Os
 diagnósticos que usam stdout e stderr passam pelo logger, e o arquivo de
 saída da GUI entra uma vez pelo callback de `fwopen`. O código registra
 falhas de disco em stderr e no campo da interface. Bloquear a gravação

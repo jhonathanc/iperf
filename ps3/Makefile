@@ -6,12 +6,14 @@ include $(PSL1GHT)/ppu_rules
 
 TITLE := iperf3
 APPID := IPERF0003
+ICON0 := $(CURDIR)/assets/ICON0.PNG
+PKGFILES := $(CURDIR)/pkgfiles
 BUILD ?= build
 BUILDDIR := $(abspath $(BUILD))/package
 TARGET := $(BUILD)/iperf3
 CORE := cjson dscp iperf_api iperf_client_api iperf_error iperf_locale \
         iperf_server_api iperf_tcp iperf_time iperf_udp iperf_util net tcp_info timer units
-OBJECTS := $(addprefix $(BUILD)/,$(addsuffix .o,$(CORE) platform main screen log))
+OBJECTS := $(addprefix $(BUILD)/,$(addsuffix .o,$(CORE) platform main screen log ui_locale ui_font))
 CPPFLAGS += $(LIBPSL1GHT_INC) -I. -I$(BUILD) -I../src
 CFLAGS += $(MACHDEP) -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -MMD -MP
 PS3_LIBS := -lrsx -lgcm_sys -lio -lsysutil -lnetctl -lnet -lsysmodule -lrt -llv2 -lm
@@ -80,8 +82,15 @@ $(BUILD)/main.o: main.c $(BUILD)/version.h $(BUILD)/build_info.h | $(BUILD)
 $(BUILD)/%.o: %.c $(BUILD)/version.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
+$(BUILD)/ui_messages.h: translations.ini tools/generate-ui.py assets/glyphs.inc | $(BUILD)
+	python3 tools/generate-ui.py --table $@
+
+$(BUILD)/main.o $(BUILD)/ui_locale.o: $(BUILD)/ui_messages.h
+
 $(TARGET).elf: $(OBJECTS) $(RUNTIME_OBJS)
 	$(CC) $(RUNTIME_FLAGS) $(MACHDEP) $(LDFLAGS) -Wl,--gc-sections,--wrap=netInitializeNetworkEx,--wrap=netFinalizeNetwork,--wrap=__getreent $(OBJECTS) $(LIBPSL1GHT_LIB) $(PS3_LIBS) -o $@
+
+$(TARGET).pkg: $(ICON0) $(wildcard $(PKGFILES)/USRDIR/*.txt)
 
 clean:
 	$(RM) -r build
