@@ -54,6 +54,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -86,15 +87,17 @@ extern    "C"
  * Gg, Mm, Kk are giga, mega, kilo respectively
  * ------------------------------------------------------------------- */
 
-    double    unit_atof(const char *s)
+    static double unit_atof_impl(const char *s, int strict)
     {
 	double    n;
 	char      suffix = '\0';
+        char      extra;
 
 	          assert(s != NULL);
 
 	/* scan the number and any suffices */
-	if (sscanf(s, "%lf%c", &n, &suffix) < 1) {
+        int fields = sscanf(s, strict ? "%lf%c%c" : "%lf%c", &n, &suffix, &extra);
+	if (fields < 1 || (strict && (fields > 2 || !isfinite(n)))) {
 		i_errno = IEUNITVAL;
 		errarg = s;
 		return 0;
@@ -123,7 +126,17 @@ extern    "C"
 	    break;
 	}
 	          return n;
-    }				/* end unit_atof */
+    }
+
+    double unit_atof(const char *s)
+    {
+        return unit_atof_impl(s, 0);
+    }
+
+    double unit_atof_socket_buffer(const char *s)
+    {
+        return unit_atof_impl(s, 1);
+    }
 
 
 /* -------------------------------------------------------------------

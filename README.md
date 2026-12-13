@@ -3,6 +3,8 @@
 iperf3:  A TCP, UDP, and SCTP network bandwidth measurement tool
 ================================================================
 
+[PlayStation 3 build and controller guide](ps3/README.md)
+
 Summary
 -------
 

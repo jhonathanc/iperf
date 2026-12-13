@@ -29,7 +29,7 @@
  * Iperf utility functions
  *
  */
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include <stdio.h>
 #include <signal.h>
@@ -40,8 +40,12 @@
 #include <sys/select.h>
 #include <sys/types.h>
 #include <sys/time.h>
+#ifdef IPERF_PS3
+#include <lv2/system.h>
+#else
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#endif
 #include <time.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -57,6 +61,19 @@
  */
 int readentropy(void *out, size_t outsize)
 {
+#ifdef IPERF_PS3
+    unsigned char *bytes = out;
+    while (outsize > 0) {
+        size_t size = outsize > RANDOM_NUMBER_MAX_SIZE ? RANDOM_NUMBER_MAX_SIZE : outsize;
+        if (sysGetRandomNumber(bytes, size) != 0) {
+            errno = EIO;
+            return -1;
+        }
+        bytes += size;
+        outsize -= size;
+    }
+    return 0;
+#else
     FILE *frandom;
     static const char rndfile[] = "/dev/urandom";
     int is_eof = 0;
@@ -78,6 +95,7 @@ int readentropy(void *out, size_t outsize)
     }
     fclose(frandom);
     return 0;
+#endif
 }
 
 
@@ -112,18 +130,20 @@ void fill_with_repeating_pattern(void *out, size_t outsize)
  * Assumes cookie has size (COOKIE_SIZE + 1) char's.
  */
 
-void
+int
 make_cookie(const char *cookie)
 {
     unsigned char *out = (unsigned char*)cookie;
     size_t pos;
     static const unsigned char rndchars[] = "abcdefghijklmnopqrstuvwxyz234567";
 
-    readentropy(out, COOKIE_SIZE);
+    if (readentropy(out, COOKIE_SIZE) < 0)
+        return -1;
     for (pos = 0; pos < (COOKIE_SIZE - 1); pos++) {
         out[pos] = rndchars[out[pos] % (sizeof(rndchars) - 1)];
     }
     out[pos] = '\0';
+    return 0;
 }
 
 
@@ -191,6 +211,10 @@ timeval_diff(struct timeval * tv0, struct timeval * tv1)
 void
 cpu_util(double pcpu[3])
 {
+#ifdef IPERF_PS3
+    if (pcpu)
+        pcpu[0] = pcpu[1] = pcpu[2] = 0.0;
+#else
     static struct iperf_time last;
     static clock_t clast;
     static struct rusage rlast;
@@ -223,11 +247,15 @@ cpu_util(double pcpu[3])
     pcpu[0] = (((ctemp - clast) * 1000000.0 / CLOCKS_PER_SEC) / timediff) * 100;
     pcpu[1] = (userdiff / timediff) * 100;
     pcpu[2] = (systemdiff / timediff) * 100;
+#endif
 }
 
 const char *
 get_system_info(void)
 {
+#ifdef IPERF_PS3
+    return "PlayStation 3 (PSL1GHT)";
+#else
     static char buf[1024];
     struct utsname  uts;
 
@@ -238,6 +266,7 @@ get_system_info(void)
 	     uts.release, uts.version, uts.machine);
 
     return buf;
+#endif
 }
 
 
@@ -502,7 +531,7 @@ iperf_dump_fdset(FILE *fp, const char *str, int nfds, fd_set *fds)
  * daemon(3) implementation for systems lacking one.
  * Cobbled together from various daemon(3) implementations,
  * not intended to be general-purpose. */
-#ifndef HAVE_DAEMON
+#if !defined(HAVE_DAEMON) && !defined(IPERF_PS3)
 int daemon(int nochdir, int noclose)
 {
     pid_t pid = 0;

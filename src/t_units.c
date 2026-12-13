@@ -30,6 +30,7 @@
 #include <string.h>
 
 #include "iperf.h"
+#include "iperf_api.h"
 #include "units.h"
 
 int
@@ -50,6 +51,17 @@ main(int argc, char **argv)
     assert(1024.0 * 1024.0 == unit_atof("1m"));
     assert(4.0 * 1024.0 * 1024.0 * 1024.0 == unit_atof("4g"));
     assert(3.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 == unit_atof("3t"));
+
+    i_errno = 0;
+    assert(256 * 1024 == unit_atof_socket_buffer("256K") && i_errno == 0);
+    assert(256 * 1024 == unit_atof_socket_buffer("262144") && i_errno == 0);
+    assert(128 * 1024 == unit_atof_socket_buffer("0.125m") && i_errno == 0);
+    unit_atof_socket_buffer("256Km");
+    assert(i_errno == IEUNITVAL);
+    i_errno = 0;
+    unit_atof_socket_buffer("nan");
+    assert(i_errno == IEUNITVAL);
+    i_errno = 0;
 
     assert(1024 * 0.5 == unit_atoi("0.5K"));
     assert(1024 == unit_atoi("1K"));

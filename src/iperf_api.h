@@ -377,6 +377,9 @@ int iperf_client_end(struct iperf_test *);
 
 /* Server routines. */
 int iperf_run_server(struct iperf_test *);
+#ifdef IPERF_PS3
+int iperf_ps3_stream_error(struct iperf_test *test);
+#endif
 int iperf_server_listen(struct iperf_test *);
 int iperf_accept(struct iperf_test *);
 int iperf_handle_message_server(struct iperf_test *);

@@ -24,6 +24,8 @@
  * This code is distributed under a BSD style license, see the LICENSE
  * file for complete information.
  */
+#include <iperf_config.h>
+
 #include <errno.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -34,7 +36,9 @@
 #include <sys/types.h>
 #include <netinet/in.h>
 #include <sys/select.h>
+#ifndef IPERF_PS3
 #include <sys/uio.h>
+#endif
 #include <arpa/inet.h>
 #include <signal.h>
 
@@ -76,6 +80,7 @@ iperf_client_worker_run(void *s) {
     struct iperf_stream *sp = (struct iperf_stream *) s;
     struct iperf_test *test = sp->test;
 
+#ifndef IPERF_PS3
     /* Blocking signal to make sure that signal will be handled by main thread */
     sigset_t set;
     sigemptyset(&set);
@@ -96,6 +101,7 @@ iperf_client_worker_run(void *s) {
     /* Allow this thread to be cancelled even if it's in a syscall */
     pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, NULL);
     pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+#endif
 
     while (! (test->done) && ! (sp->done)) {
         if (sp->sender) {
@@ -185,8 +191,10 @@ iperf_create_streams(struct iperf_test *test, int sender)
 #endif /* HAVE_TCP_CONGESTION */
 
         sp = iperf_new_stream(test, s, sender);
-        if (!sp)
+        if (!sp) {
+            close(s);
             return -1;
+        }
 
         /* Perform the new stream callback */
         if (test->on_new_stream)
@@ -335,8 +343,12 @@ iperf_handle_message_client(struct iperf_test *test)
         iperf_printf(test, "Reading new State from the Server - current state is %d-%s\n", test->state, state_to_text(test->state));
     }
 
-    /*!!! Why is this read() and not Nread()? */
-    if ((rval = read(test->ctrl_sck, (char*) &test->state, sizeof(signed char))) <= 0) {
+#ifdef IPERF_PS3
+    signed char state;
+    if ((rval = Nread(test->ctrl_sck, (char *)&state, sizeof(state), Ptcp)) <= 0) {
+#else
+    if ((rval = read(test->ctrl_sck, (char*)&test->state, sizeof(test->state))) <= 0) {
+#endif
         if (rval == 0) {
             i_errno = IECTRLCLOSE;
             return -1;
@@ -345,6 +357,9 @@ iperf_handle_message_client(struct iperf_test *test)
             return -1;
         }
     }
+#ifdef IPERF_PS3
+    iperf_set_test_state(test, state);
+#endif
 
     if (test->debug_level >= DEBUG_LEVEL_INFO) {
         iperf_printf(test, "State change: client received and changed State to %d-%s\n", test->state, state_to_text(test->state));
@@ -439,8 +454,10 @@ iperf_handle_message_client(struct iperf_test *test)
 int
 iperf_connect(struct iperf_test *test)
 {
-    int opt, n;
-    socklen_t len;
+    int n;
+#if defined(HAVE_TCP_USER_TIMEOUT) || defined(TCP_MAXSEG)
+    int opt;
+#endif
 
     if (NULL == test)
     {
@@ -450,7 +467,10 @@ iperf_connect(struct iperf_test *test)
     FD_ZERO(&test->read_set);
     FD_ZERO(&test->write_set);
 
-    make_cookie(test->cookie);
+    if (make_cookie(test->cookie) < 0) {
+        i_errno = IESENDCOOKIE;
+        return -1;
+    }
 
     /* Create and connect the control channel */
     if (test->ctrl_sck < 0)
@@ -460,6 +480,10 @@ iperf_connect(struct iperf_test *test)
         i_errno = IECONNECT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(test->ctrl_sck, PS3_SOCKET_CONTROL);
+    ps3_log_socket_buffers(test->ctrl_sck);
+#endif
 
     // set TCP_NODELAY for lower latency on control messages
     int flag = 1;
@@ -491,7 +515,8 @@ iperf_connect(struct iperf_test *test)
     FD_SET(test->ctrl_sck, &test->read_set);
     if (test->ctrl_sck > test->max_fd) test->max_fd = test->ctrl_sck;
 
-    len = sizeof(opt);
+#ifdef TCP_MAXSEG
+    socklen_t len = sizeof(opt);
     if (getsockopt(test->ctrl_sck, IPPROTO_TCP, TCP_MAXSEG, &opt, &len) < 0) {
         test->ctrl_sck_mss = 0;
     }
@@ -509,6 +534,7 @@ iperf_connect(struct iperf_test *test)
         }
     }
 
+#endif
     if (test->verbose) {
 	printf("Control connection MSS %d\n", test->ctrl_sck_mss);
     }
@@ -605,6 +631,9 @@ iperf_client_end(struct iperf_test *test)
     if (test->ctrl_sck >= 0) {
         // Make sure all control messages are received by the server before the socket is closed
         iperf_sync_close_socket(test->ctrl_sck);
+#ifdef IPERF_PS3
+        test->ctrl_sck = -1;
+#endif
     }
 
     return 0;
@@ -628,6 +657,9 @@ iperf_run_client(struct iperf_test * test)
     int64_t timeout_us;
     int64_t rcv_timeout_us;
     int i_errno_save;
+#ifdef IPERF_PS3
+    int saved_errno;
+#endif
 
     if (NULL == test)
     {
@@ -673,6 +705,10 @@ iperf_run_client(struct iperf_test * test)
 
     startup = 1;
     while (test->state != IPERF_DONE) {
+#ifdef IPERF_PS3
+        if (iperf_ps3_stream_error(test) < 0)
+            goto cleanup_and_fail;
+#endif
 	memcpy(&read_set, &test->read_set, sizeof(fd_set));
 	memcpy(&write_set, &test->write_set, sizeof(fd_set));
 	iperf_time_now(&now);
@@ -755,14 +791,20 @@ iperf_run_client(struct iperf_test * test)
 	        startup = 0;
 
                 /* Create and spin up threads */
+#ifndef IPERF_PS3
                 pthread_attr_t attr;
                 if (pthread_attr_init(&attr) != 0) {
                     i_errno = IEPTHREADATTRINIT;
                     goto cleanup_and_fail;
                 }
+#endif
 
                 SLIST_FOREACH(sp, &test->streams, streams) {
+#ifdef IPERF_PS3
+                    if (ps3_thread_create(&sp->thr, iperf_client_worker_run, sp, "iperf stream") != 0) {
+#else
                     if (pthread_create(&(sp->thr), &attr, &iperf_client_worker_run, sp) != 0) {
+#endif
                         i_errno = IEPTHREADCREATE;
                         goto cleanup_and_fail;
                     }
@@ -774,10 +816,12 @@ iperf_run_client(struct iperf_test * test)
                 if (test->debug_level >= DEBUG_LEVEL_INFO) {
                     iperf_printf(test, "All threads created\n");
                 }
+#ifndef IPERF_PS3
                 if (pthread_attr_destroy(&attr) != 0) {
                     i_errno = IEPTHREADATTRDESTROY;
                     goto cleanup_and_fail;
                 }
+#endif
 
 	    }
 
@@ -820,14 +864,14 @@ iperf_run_client(struct iperf_test * test)
                         int rc;
                         sp->done = 1;
                         if (sp->thread_created == 1) {
-                            rc = pthread_cancel(sp->thr);
+                            rc = iperf_stream_cancel(sp);
                             if (!IPERF_THREAD_GONE(rc)) {
                                 i_errno = IEPTHREADCANCEL;
                                 errno = rc;
                                 iperf_err(test, "sender cancel in pthread_cancel - %s", iperf_strerror(i_errno));
                                 goto cleanup_and_fail;
                             }
-                            rc = pthread_join(sp->thr, NULL);
+                            rc = iperf_stream_join(sp);
                             if (!IPERF_THREAD_GONE(rc)) {
                                 i_errno = IEPTHREADJOIN;
                                 errno = rc;
@@ -861,14 +905,14 @@ iperf_run_client(struct iperf_test * test)
             int rc;
             sp->done = 1;
             if (sp->thread_created == 1) {
-                rc = pthread_cancel(sp->thr);
+                rc = iperf_stream_cancel(sp);
                 if (!IPERF_THREAD_GONE(rc)) {
                     i_errno = IEPTHREADCANCEL;
                     errno = rc;
                     iperf_err(test, "receiver cancel in pthread_cancel - %s", iperf_strerror(i_errno));
                     goto cleanup_and_fail;
                 }
-                rc = pthread_join(sp->thr, NULL);
+                rc = iperf_stream_join(sp);
                 if (!IPERF_THREAD_GONE(rc)) {
                     i_errno = IEPTHREADJOIN;
                     errno = rc;
@@ -900,21 +944,34 @@ iperf_run_client(struct iperf_test * test)
 
   cleanup_and_fail:
     /* Cancel all outstanding threads */
+#ifdef IPERF_PS3
+    saved_errno = errno;
+    test->done = 1;
+    SLIST_FOREACH(sp, &test->streams, streams) {
+        sp->done = 1;
+        if (sp->thread_created)
+            iperf_stream_cancel(sp);
+    }
+#endif
     i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {
+#ifndef IPERF_PS3
         if (sp->done) {
             continue;
         }
+#endif
         sp->done = 1;
         int rc;
         if (sp->thread_created == 1) {
-            rc = pthread_cancel(sp->thr);
+#ifndef IPERF_PS3
+            rc = iperf_stream_cancel(sp);
             if (!IPERF_THREAD_GONE(rc)) {
                 i_errno = IEPTHREADCANCEL;
                 errno = rc;
                 iperf_err(test, "cleanup_and_fail in pthread_cancel - %s", iperf_strerror(i_errno));
             }
-            rc = pthread_join(sp->thr, NULL); 
+#endif
+            rc = iperf_stream_join(sp);
             if (!IPERF_THREAD_GONE(rc)) {
                 i_errno = IEPTHREADJOIN;
                 errno = rc;
@@ -932,6 +989,14 @@ iperf_run_client(struct iperf_test * test)
     i_errno = i_errno_save;
 
     iperf_client_end(test);
+#ifdef IPERF_PS3
+    if (test->ctrl_sck >= 0) {
+        close(test->ctrl_sck);
+        test->ctrl_sck = -1;
+    }
+    i_errno = i_errno_save;
+    errno = saved_errno;
+#endif
     if (test->json_output) {
         cJSON_AddStringToObject(test->json_top, "error", iperf_strerror(i_errno));
         iperf_json_finish(test);

@@ -24,7 +24,7 @@
  * This code is distributed under a BSD style license, see the LICENSE
  * file for complete information.
  */
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +33,10 @@
 #include <unistd.h>
 #include <assert.h>
 #include <arpa/inet.h>
+#ifndef IPERF_PS3
 #include <net/if.h>
 #include <netdb.h>
+#endif
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <netinet/in.h>
@@ -524,33 +526,42 @@ iperf_udp_gro(struct iperf_test *test, int s)
 /*
  * iperf_udp_announce
  *
- * Like netannounce() but binds to the control connection's local address so
- * the kernel has no source address to guess.  Falls back to wildcard if the
- * address cannot be determined or bound.
+ * Bind to the control connection's local address unless an explicit bind
+ * address was given. Fall back to the wildcard address if needed.
  */
 static int
 iperf_udp_announce(struct iperf_test *test)
 {
+#ifdef IPERF_PS3
+    struct sockaddr_in sa;
+    char host[INET_ADDRSTRLEN];
+#else
     struct sockaddr_storage sa;
-    socklen_t salen = sizeof(sa);
-    /* Widest numeric form either family can produce: IPv6 plus a %scope
-     * suffix.  IPv4 and IPv4-mapped addresses are shorter and also fit. */
+    /* IPv6 plus the interface scope suffix. */
     char host[INET6_ADDRSTRLEN + IF_NAMESIZE];
-    int s;
+#endif
+    socklen_t salen = sizeof(sa);
 
-    /* Skip if -B was given; that address is already the socket's source. */
     if (test->bind_address == NULL && test->ctrl_sck >= 0 &&
-        getsockname(test->ctrl_sck, (struct sockaddr *) &sa, &salen) == 0 &&
-        getnameinfo((struct sockaddr *) &sa, salen, host, sizeof(host),
-                    NULL, 0, NI_NUMERICHOST) == 0) {
-        s = netannounce(test->settings->domain, Pudp, host, test->bind_dev,
-                        test->server_port);
-        if (s >= 0)
-            return s;
-        if (test->debug)
-            iperf_printf(test,
-                "iperf_udp_announce: bind to %s failed, "
-                "falling back to wildcard address\n", host);
+        getsockname(test->ctrl_sck, (struct sockaddr *) &sa, &salen) == 0) {
+#ifdef IPERF_PS3
+        int numeric_host = sa.sin_family == AF_INET &&
+            inet_ntop(AF_INET, &sa.sin_addr, host, sizeof(host)) != NULL;
+#else
+        int numeric_host = getnameinfo((struct sockaddr *) &sa, salen,
+                                      host, sizeof(host), NULL, 0,
+                                      NI_NUMERICHOST) == 0;
+#endif
+        if (numeric_host) {
+            int s = netannounce(test->settings->domain, Pudp, host,
+                                test->bind_dev, test->server_port);
+            if (s >= 0)
+                return s;
+            if (test->debug)
+                iperf_printf(test,
+                    "iperf_udp_announce: bind to %s failed, "
+                    "falling back to wildcard address\n", host);
+        }
     }
 
     return netannounce(test->settings->domain, Pudp, test->bind_address,
@@ -583,7 +594,15 @@ iperf_udp_accept(struct iperf_test *test)
      * of the socket to the client.
      */
     len = sizeof(sa_peer);
-    if ((sz = recvfrom(test->prot_listener, &buf, sizeof(buf), 0, (struct sockaddr *) &sa_peer, &len)) < 0) {
+    int recv_flags = 0;
+#ifdef IPERF_PS3
+    recv_flags = MSG_DONTWAIT;
+#endif
+    if ((sz = recvfrom(test->prot_listener, &buf, sizeof(buf), recv_flags, (struct sockaddr *) &sa_peer, &len)) < 0) {
+#ifdef IPERF_PS3
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            return PS3_ACCEPT_RETRY;
+#endif
         i_errno = IESTREAMACCEPT;
         return -1;
     }
@@ -592,6 +611,9 @@ iperf_udp_accept(struct iperf_test *test)
         i_errno = IESTREAMACCEPT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
@@ -621,6 +643,9 @@ iperf_udp_accept(struct iperf_test *test)
     if (test->settings->gro)
         iperf_udp_gro(test, s);
 
+#ifdef IPERF_PS3
+    ps3_log_socket_buffers(s);
+#endif
 #if defined(HAVE_SO_MAX_PACING_RATE)
     /* If socket pacing is specified, try it. */
     if (test->settings->fqrate) {
@@ -656,6 +681,9 @@ iperf_udp_accept(struct iperf_test *test)
     FD_CLR(test->prot_listener, &test->read_set); // No control messages from old listener
     test->prot_listener = iperf_udp_announce(test);
     if (test->prot_listener < 0) {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         i_errno = IESTREAMLISTEN;
         return -1;
     }
@@ -665,7 +693,10 @@ iperf_udp_accept(struct iperf_test *test)
 
     /* Let the client know we're ready "accept" another UDP "stream" */
     buf = UDP_CONNECT_REPLY;
-    if (write(s, &buf, sizeof(buf)) < 0) {
+    if (Nwrite(s, (const char *)&buf, sizeof(buf), Pudp) != sizeof(buf)) {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
         i_errno = IESTREAMWRITE;
         return -1;
     }
@@ -719,12 +750,14 @@ iperf_udp_connect(struct iperf_test *test)
         i_errno = IESTREAMCONNECT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 
     /* Check and set socket buffer sizes */
     rc = iperf_udp_buffercheck(test, s);
     if (rc < 0)
-	/* error */
-	return rc;
+        goto fail;
 
     if (test->settings->gso)
         iperf_udp_gso(test, s);
@@ -745,7 +778,7 @@ iperf_udp_connect(struct iperf_test *test)
 	    test->settings->socket_bufsize = bufsize;
 	    rc = iperf_udp_buffercheck(test, s);
 	    if (rc < 0)
-		return rc;
+		goto fail;
 	}
     }
 
@@ -775,7 +808,7 @@ iperf_udp_connect(struct iperf_test *test)
 
     /* Set common socket options */
     if (iperf_common_sockopts(test, s) < 0) {
-        return -1;
+        goto fail;
     }
 
 #ifdef SO_RCVTIMEO
@@ -793,10 +826,10 @@ iperf_udp_connect(struct iperf_test *test)
     if (test->debug) {
         printf("Sending Connect message to Socket %d\n", s);
     }
-    if (write(s, &buf, sizeof(buf)) < 0) {
+    if (Nwrite(s, (const char *)&buf, sizeof(buf), Pudp) != sizeof(buf)) {
         // XXX: Should this be changed to IESTREAMCONNECT?
         i_errno = IESTREAMWRITE;
-        return -1;
+        goto fail;
     }
 
     /*
@@ -807,9 +840,14 @@ iperf_udp_connect(struct iperf_test *test)
     if (test->reverse) /* In reverse mode allow few packets to have the "accept" response - to handle out of order packets */
         max_len_wait_for_reply += MAX_REVERSE_OUT_OF_ORDER_PACKETS * test->settings->blksize;
     do {
-        if ((sz = recv(s, &buf, sizeof(buf), 0)) < 0) {
+#ifdef IPERF_PS3
+        sz = ps3_recv(s, &buf, sizeof(buf), 0);
+#else
+        sz = recv(s, &buf, sizeof(buf), 0);
+#endif
+        if (sz <= 0) {
             i_errno = IESTREAMREAD;
-            return -1;
+            goto fail;
         }
         if (test->debug) {
             printf("Connect received for Socket %d, sz=%d, buf=%x, i=%d, max_len_wait_for_reply=%d\n", s, sz, buf, i, max_len_wait_for_reply);
@@ -819,10 +857,17 @@ iperf_udp_connect(struct iperf_test *test)
 
     if (buf != UDP_CONNECT_REPLY  && buf != LEGACY_UDP_CONNECT_REPLY) {
         i_errno = IESTREAMREAD;
-        return -1;
+        goto fail;
     }
 
     return s;
+
+fail: {
+        int saved_errno = errno;
+        close(s);
+        errno = saved_errno;
+        return -1;
+    }
 }
 
 

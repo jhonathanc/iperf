@@ -131,10 +131,13 @@ iperf_tcp_accept(struct iperf_test * test)
     struct sockaddr_storage addr;
 
     len = sizeof(addr);
-    if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+    if ((s = iperf_socket_accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
         i_errno = IESTREAMCONNECT;
         return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 #if defined(HAVE_SO_MAX_PACING_RATE)
     /* If fq socket pacing is specified, enable it. */
 
@@ -152,6 +155,17 @@ iperf_tcp_accept(struct iperf_test * test)
     }
 #endif /* HAVE_SO_MAX_PACING_RATE */
 
+#ifdef IPERF_PS3
+    int count = Nread(s, cookie, COOKIE_SIZE, Ptcp);
+    if (count != COOKIE_SIZE || memcmp(test->cookie, cookie, COOKIE_SIZE) != 0) {
+        ps3_log(PS3_LOG_DEBUG, "stream cookie rejected fd=%d received=%d errno=%d", s, count, errno);
+        if (count == COOKIE_SIZE)
+            Nwrite(s, (char *)&rbuf, sizeof(rbuf), Ptcp);
+        close(s);
+        return PS3_ACCEPT_RETRY;
+    }
+    ps3_log_socket_buffers(s);
+#else
     if (Nread(s, cookie, COOKIE_SIZE, Ptcp) < 0) {
         i_errno = IERECVCOOKIE;
         close(s);
@@ -164,6 +178,7 @@ iperf_tcp_accept(struct iperf_test * test)
         }
         close(s);
     }
+#endif
 
     return s;
 }
@@ -198,6 +213,7 @@ iperf_tcp_listen(struct iperf_test *test)
 	int proto = 0;
 
         FD_CLR(s, &test->read_set);
+        test->listener = -1;
         close(s);
 
         snprintf(portstr, 6, "%d", test->server_port);
@@ -231,6 +247,9 @@ iperf_tcp_listen(struct iperf_test *test)
             i_errno = IESTREAMLISTEN;
             return -1;
         }
+#ifdef IPERF_PS3
+        ps3_socket_role(s, PS3_SOCKET_LISTENER);
+#endif
 
         if (test->no_delay) {
             opt = 1;
@@ -243,6 +262,7 @@ iperf_tcp_listen(struct iperf_test *test)
                 return -1;
             }
         }
+#ifdef TCP_MAXSEG
         // XXX: Setting MSS is very buggy!
         if ((opt = test->settings->mss)) {
             if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
@@ -254,6 +274,7 @@ iperf_tcp_listen(struct iperf_test *test)
                 return -1;
             }
         }
+#endif
         if ((opt = test->settings->socket_bufsize)) {
             if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
 		saved_errno = errno;
@@ -325,20 +346,20 @@ iperf_tcp_listen(struct iperf_test *test)
         freeaddrinfo(res);
 
         if (listen(s, INT_MAX) < 0) {
+            saved_errno = errno;
             i_errno = IESTREAMLISTEN;
             close(s);
+            errno = saved_errno;
             return -1;
         }
 
         test->listener = s;
     }
 
+    /* The server owns test->listener from here, including on error. */
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
     }
@@ -347,16 +368,13 @@ iperf_tcp_listen(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > sndbuf_actual) {
 	i_errno = IESETBUF2;
-    close(s);
+        errno = 0;
 	return -1;
     }
 
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
     if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
-	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
     }
@@ -365,13 +383,12 @@ iperf_tcp_listen(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > rcvbuf_actual) {
 	i_errno = IESETBUF2;
-        close(s);
+        errno = 0;
 	return -1;
     }
 
     /* Set common socket options */
     if (iperf_common_sockopts(test, s) < 0) {
-        close(s);
         return -1;
     }
 
@@ -412,6 +429,9 @@ iperf_tcp_connect(struct iperf_test *test)
 	i_errno = IESTREAMCONNECT;
 	return -1;
     }
+#ifdef IPERF_PS3
+    ps3_socket_role(s, PS3_SOCKET_STREAM);
+#endif
 
     /* Set socket options */
     if (test->no_delay) {
@@ -425,6 +445,7 @@ iperf_tcp_connect(struct iperf_test *test)
             return -1;
         }
     }
+#ifdef TCP_MAXSEG
     if ((opt = test->settings->mss)) {
         if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
 	    saved_errno = errno;
@@ -435,6 +456,7 @@ iperf_tcp_connect(struct iperf_test *test)
             return -1;
         }
     }
+#endif
     if ((opt = test->settings->socket_bufsize)) {
         if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
 	    saved_errno = errno;

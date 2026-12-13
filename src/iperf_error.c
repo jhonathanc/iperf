@@ -41,6 +41,12 @@ char iperf_timestrerr[100];
 void
 iperf_err(struct iperf_test *test, const char *format, ...)
 {
+#ifdef IPERF_PS3
+    int saved_errno = errno;
+    if (i_errno)
+        ps3_log(PS3_LOG_INFO, "iperf_err i_errno=%d errno=%d (%s)", i_errno, saved_errno,
+                saved_errno ? strerror(saved_errno) : "-");
+#endif
     va_list argp;
     char str[1000];
     time_t now;
@@ -83,6 +89,9 @@ iperf_err(struct iperf_test *test, const char *format, ...)
 
     }
     va_end(argp);
+#ifdef IPERF_PS3
+    errno = saved_errno;
+#endif
 }
 
 /* Do a printf to stderr or log file as appropriate, then exit(0). */

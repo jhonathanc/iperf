@@ -27,7 +27,7 @@
 #ifndef __IPERF_H
 #define __IPERF_H
 
-#include "iperf_config.h"
+#include <iperf_config.h>
 
 #include <sys/time.h>
 #include <sys/types.h>
@@ -43,7 +43,9 @@
 #else
 #include <netinet/tcp.h>
 #endif
+#ifndef IPERF_PS3
 #include <net/if.h> // for IFNAMSIZ
+#endif
 
 #if defined(HAVE_CPUSET_SETAFFINITY)
 #include <sys/param.h>
@@ -62,6 +64,12 @@
 #endif // HAVE_SSL
 
 #include "iperf_pthread.h"
+
+#ifdef IPERF_PS3
+#define IPERF_ADDRESS_STRLEN INET_ADDRSTRLEN
+#else
+#define IPERF_ADDRESS_STRLEN INET6_ADDRSTRLEN
+#endif
 
 /*
  * Atomic types highly desired, but if not, we approximate what we need
@@ -207,9 +215,20 @@ struct iperf_stream
 {
     struct iperf_test* test;
 
+#ifdef IPERF_PS3
+    struct ps3_thread thr;
+#else
     pthread_t thr;
+#endif
     int thread_created;
+#ifdef IPERF_PS3
+    atomic_int done;
+    atomic_int io_error;
+    int io_errno;
+    int64_t io_error_time;
+#else
     int       done;
+#endif
 
     /* configurable members */
     int       local_port;
@@ -235,15 +254,25 @@ struct iperf_stream
      * for udp measurements - This can be a structure outside stream, and
      * stream can have a pointer to this
      */
+#ifdef IPERF_PS3
+    _Atomic int64_t packet_count;
+#else
     int64_t   packet_count;
+#endif
     int64_t   peer_packet_count;
     int64_t   peer_omitted_packet_count;
     int64_t   omitted_packet_count;
+#ifdef IPERF_PS3
+    _Atomic double jitter;
+    _Atomic int64_t outoforder_packets;
+    _Atomic int64_t cnt_error;
+#else
     double    jitter;
-    double    prev_transit;
     int64_t   outoforder_packets;
-    int64_t   omitted_outoforder_packets;
     int64_t   cnt_error;
+#endif
+    double    prev_transit;
+    int64_t   omitted_outoforder_packets;
     int64_t   omitted_cnt_error;
     uint64_t  target;
 
@@ -303,14 +332,22 @@ enum debug_level {
 
 struct iperf_test
 {
+#ifdef IPERF_PS3
+    sys_lwmutex_t print_mutex;
+#else
     pthread_mutex_t print_mutex;
+#endif
 
     char      role;                             /* 'c' lient or 's' erver */
     enum iperf_mode mode;
     int       sender_has_retransmits;
     int       other_side_has_retransmits;       /* used if mode == BIDIRECTIONAL */
     struct protocol *protocol;
+#ifdef IPERF_PS3
+    _Atomic signed char state;
+#else
     signed char state;
+#endif
     char     *server_hostname;                  /* -c option */
     char     *tmp_template;
     char     *bind_address;                     /* first -B option */
@@ -388,7 +425,11 @@ struct iperf_test
     void      (*reporter_callback) (struct iperf_test *);
     Timer     *omit_timer;
     Timer     *timer;
+#ifdef IPERF_PS3
+    atomic_int done;
+#else
     int        done;
+#endif
     Timer     *stats_timer;
     Timer     *reporter_timer;
 
@@ -473,7 +514,11 @@ struct iperf_test
 #define MAX_OMIT_TIME 600
 #define MAX_BURST 1000
 #define MAX_MSS (32 * 1024 - 1)
+#ifdef IPERF_PS3
+#define MAX_STREAMS 8
+#else
 #define MAX_STREAMS 128
+#endif
 
 #define TIMESTAMP_FORMAT "%c "
 
